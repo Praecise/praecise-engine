@@ -135,10 +135,16 @@ fn physical_batch() -> usize {
     })
 }
 
-/// Prompt tokens one slot may contribute to a single batch. Bounding the
-/// per-slot share lets several prefills advance together instead of one long
-/// prompt consuming every step's spare capacity until it is done.
+/// Prompt tokens a prefill step decodes at most. A prompt is decoded in chunks
+/// that end at multiples of this many positions, one sequence per step, so the
+/// same prompt is always split the same way whatever else the engine serves.
 const PREFILL_CHUNK: usize = 512;
+
+/// Sequences a decode step extends at most. The kernels for a few rows (the
+/// vector kernels) and for many (the matrix kernels) sum in different orders,
+/// so a step never holds more rows than the vector kernels take, and a
+/// sequence's tokens are computed the same way however many others decode.
+const DECODE_GROUP: usize = 8;
 
 /// How long the scheduler parks waiting for the first request before looping to
 /// re-check the shutdown signal. Bounds shutdown latency when idle without
@@ -1754,6 +1760,10 @@ fn scheduler_loop(
     let mut tick: u64 = 0;
     let mut batch = LlamaBatch::new(physical_batch(), n_slots as i32);
 
+    // Counts steps: alternates prefill and decode steps and rotates which
+    // sequences a step serves first.
+    let mut turn: usize = 0;
+
     loop {
         if shutdown_rx.try_recv().is_ok() {
             break;
@@ -1889,7 +1899,27 @@ fn scheduler_loop(
             );
         }
 
-        // Draft for every sequence that is generating. The drafter writes its
+        // A step either decodes one prompt chunk of one sequence or extends up
+        // to DECODE_GROUP generating sequences, never both: mixed in one batch,
+        // the batch is split into equal shares per sequence, and a prompt would
+        // be cut differently depending on what decodes beside it.
+        turn = turn.wrapping_add(1);
+        let order: Vec<usize> = (0..slots.len()).map(|k| (k + turn) % slots.len()).collect();
+        let any_prefill = slots.iter().flatten().any(|s| s.pending_prompt.is_some());
+        let any_extend = slots.iter().flatten().any(|s| s.pending_token.is_some());
+        let prefill_step = any_prefill && (!any_extend || turn % 2 == 0);
+        let extend_set: Vec<usize> = if prefill_step {
+            Vec::new()
+        } else {
+            order
+                .iter()
+                .copied()
+                .filter(|&i| slots[i].as_ref().is_some_and(|s| s.pending_token.is_some()))
+                .take(DECODE_GROUP)
+                .collect()
+        };
+
+        // Draft for every sequence this step extends. The drafter writes its
         // block into the draft context, which is then trimmed back to what the
         // target holds before the verify batch reaches it.
         let mut drafts: Vec<Vec<LlamaToken>> = vec![Vec::new(); slots.len()];
@@ -1900,7 +1930,7 @@ fn scheduler_loop(
             .count();
         if let Some(sp) = spec.as_mut().filter(|_| generating <= spec_max_active(spec_type.unwrap_or(0))) {
             let mut asked = false;
-            for seq in slots.iter().flatten() {
+            for seq in extend_set.iter().filter_map(|&i| slots[i].as_ref()) {
                 let Some(id_last) = seq.pending_token else {
                     continue;
                 };
@@ -1918,8 +1948,8 @@ fn scheduler_loop(
             if asked {
                 match sp.draft() {
                     Ok(()) => {
-                        for (slot_idx, maybe_seq) in slots.iter().enumerate() {
-                            if let Some(seq) = maybe_seq
+                        for &slot_idx in &extend_set {
+                            if let Some(seq) = slots[slot_idx].as_ref()
                                 && seq.speculate
                                 && seq.pending_token.is_some()
                             {
@@ -1939,10 +1969,9 @@ fn scheduler_loop(
         let mut logits_slot: Vec<(i32, usize)> = Vec::with_capacity(n_slots);
         let mut step: Vec<StepRow> = Vec::new();
 
-        // Extension first: every running sequence contributes exactly one token,
-        // so a slot mid-prefill can never hold back the slots already generating.
-        for (slot_idx, maybe_seq) in slots.iter_mut().enumerate() {
-            let Some(seq) = maybe_seq.as_mut() else {
+        // Extension: each sequence of this step's group contributes one token.
+        for &slot_idx in &extend_set {
+            let Some(seq) = slots[slot_idx].as_mut() else {
                 continue;
             };
             let Some(tok) = seq.pending_token.take() else {
@@ -1973,18 +2002,24 @@ fn scheduler_loop(
             drafts[slot_idx].truncate(n_added);
         }
 
-        // Prefill with what capacity is left, capped per slot.
-        for (slot_idx, maybe_seq) in slots.iter_mut().enumerate() {
-            let Some(seq) = maybe_seq.as_mut() else {
+        // Prefill: one chunk of one sequence, ending at the next multiple of
+        // PREFILL_CHUNK positions.
+        let prefill_slot = order
+            .iter()
+            .copied()
+            .find(|&i| prefill_step && slots[i].as_ref().is_some_and(|s| s.pending_prompt.is_some()));
+        for slot_idx in prefill_slot {
+            let Some(seq) = slots[slot_idx].as_mut() else {
                 continue;
             };
             let Some(prompt) = seq.pending_prompt.take() else {
                 continue;
             };
 
+            let to_boundary = PREFILL_CHUNK - (seq.n_past.max(0) as usize % PREFILL_CHUNK);
             let room = physical_batch()
                 .saturating_sub(batch.n_tokens() as usize)
-                .min(PREFILL_CHUNK);
+                .min(to_boundary);
             let start = seq.prefill_cursor;
             // Stop at the next checkpoint cut, so the state after this step is
             // the state at the cut, and before the next media chunk, which the
