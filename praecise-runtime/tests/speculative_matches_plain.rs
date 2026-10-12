@@ -430,15 +430,18 @@ fn verify_rows_match_single_decode() {
     assert_eq!(mismatched, 0, "{mismatched} of {} rows differ from single-token decode", want.len());
 }
 
-/// What plain concurrent decoding needs: a sequence's logits do not depend on
-/// how its prompt was cut into prefill chunks, nor on another sequence's rows
-/// in the same decode. Reports each separately.
+/// What plain concurrent decoding needs, for the batches the engine builds: a
+/// sequence's rows (one decoded token, or a verified block) give the same
+/// logits alone and in one step with another sequence's rows, eight rows at
+/// most. The engine never batches a prompt chunk with anything else and cuts
+/// prompts at fixed positions, so those shapes need no check here.
 #[test]
 #[ignore = "needs a model: PRAECISE_TEST_SPEC_MODEL"]
 fn rows_match_across_batch_composition() {
     use llama_cpp_2::context::params::LlamaContextParams;
     use llama_cpp_2::llama_batch::LlamaBatch;
     use llama_cpp_2::model::AddBos;
+    use llama_cpp_2::token::LlamaToken;
     use std::num::NonZeroU32;
 
     let backend = backend();
@@ -453,50 +456,49 @@ fn rows_match_across_batch_composition() {
     };
     let a = model.str_to_token(&format!("Copy this code exactly:\n\n{CODE}"), AddBos::Always).unwrap();
     let b = model.str_to_token("Explain how a refrigerator moves heat from inside to outside.", AddBos::Always).unwrap();
-    let last_logits = |ctx: &llama_cpp_2::context::LlamaContext<'_>, i: i32| ctx.get_logits_ith(i).to_vec();
-    let same = |x: &[f32], y: &[f32]| {
-        let max = x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
-        (x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()), max)
-    };
-
-    // Seq 0's prompt in one prefill, alone.
-    let mut whole = model.new_context(&backend, params()).unwrap();
-    let mut bt = LlamaBatch::new(a.len(), 1);
-    for (i, t) in a.iter().enumerate() {
-        bt.add(*t, i as i32, &[0], i + 1 == a.len()).unwrap();
-    }
-    whole.decode(&mut bt).unwrap();
-    let want = last_logits(&whole, a.len() as i32 - 1);
-    drop(whole);
-
-    // The same prompt in chunks of 7.
-    let mut chunked = model.new_context(&backend, params()).unwrap();
-    for (c, chunk) in a.chunks(7).enumerate() {
-        let mut bt = LlamaBatch::new(chunk.len(), 1);
-        for (i, t) in chunk.iter().enumerate() {
-            let pos = c * 7 + i;
-            bt.add(*t, pos as i32, &[0], pos + 1 == a.len()).unwrap();
+    let (prompt, rest) = a.split_at(a.len() / 2);
+    let prefill = |ctx: &mut llama_cpp_2::context::LlamaContext<'_>, seq: i32, toks: &[LlamaToken]| {
+        let mut bt = LlamaBatch::new(toks.len(), 1);
+        for (i, t) in toks.iter().enumerate() {
+            bt.add(*t, i as i32, &[seq], false).unwrap();
         }
-        chunked.decode(&mut bt).unwrap();
+        ctx.decode(&mut bt).unwrap();
+    };
+    let same = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits());
+    let mut failures = Vec::new();
+    // Blocks of 1 (a decoded token) to 7 rows (a verified block of 6 drafts),
+    // beside 1 to 8 - block rows of the other sequence.
+    for block in 1..=7usize {
+        let rows = &rest[..block];
+        let mut alone = model.new_context(&backend, params()).unwrap();
+        prefill(&mut alone, 0, prompt);
+        let mut bt = LlamaBatch::new(block, 1);
+        for (i, t) in rows.iter().enumerate() {
+            bt.add(*t, (prompt.len() + i) as i32, &[0], true).unwrap();
+        }
+        alone.decode(&mut bt).unwrap();
+        let want: Vec<Vec<f32>> = (0..block).map(|i| alone.get_logits_ith(i as i32).to_vec()).collect();
+        drop(alone);
+        for others in 1..=(8 - block) {
+            let mut beside = model.new_context(&backend, params()).unwrap();
+            prefill(&mut beside, 0, prompt);
+            prefill(&mut beside, 1, &b);
+            let mut bt = LlamaBatch::new(8, 2);
+            for i in 0..others {
+                bt.add(b[i % b.len()], (b.len() + i) as i32, &[1], true).unwrap();
+            }
+            for (i, t) in rows.iter().enumerate() {
+                bt.add(*t, (prompt.len() + i) as i32, &[0], true).unwrap();
+            }
+            beside.decode(&mut bt).unwrap();
+            let got: Vec<Vec<f32>> = (0..block).map(|i| beside.get_logits_ith((others + i) as i32).to_vec()).collect();
+            if !want.iter().zip(&got).all(|(w, g)| same(w, g)) {
+                failures.push(format!("block of {block} beside {others} other rows"));
+            }
+        }
     }
-    let got = last_logits(&chunked, ((a.len() - 1) % 7) as i32);
-    drop(chunked);
-    let (chunk_same, chunk_max) = same(&want, &got);
-    eprintln!("prefill in chunks of 7 vs whole: bit-identical {chunk_same}, max |diff| {chunk_max:e}");
-
-    // The same prompt in one prefill beside another sequence's prompt.
-    let mut beside = model.new_context(&backend, params()).unwrap();
-    let mut bt = LlamaBatch::new(a.len() + b.len(), 2);
-    for (i, t) in b.iter().enumerate() {
-        bt.add(*t, i as i32, &[1], false).unwrap();
+    for f in &failures {
+        eprintln!("differs: {f}");
     }
-    for (i, t) in a.iter().enumerate() {
-        bt.add(*t, i as i32, &[0], i + 1 == a.len()).unwrap();
-    }
-    beside.decode(&mut bt).unwrap();
-    let got = last_logits(&beside, (a.len() + b.len()) as i32 - 1);
-    let (beside_same, beside_max) = same(&want, &got);
-    eprintln!("prefill beside another sequence vs alone: bit-identical {beside_same}, max |diff| {beside_max:e}");
-
-    assert!(chunk_same && beside_same, "a sequence's logits depend on how it is batched");
+    assert!(failures.is_empty(), "a sequence's rows depend on what shares their step");
 }
