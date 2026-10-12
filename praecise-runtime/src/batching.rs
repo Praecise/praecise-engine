@@ -1908,7 +1908,7 @@ fn scheduler_loop(
         let any_prefill = slots.iter().flatten().any(|s| s.pending_prompt.is_some());
         let any_extend = slots.iter().flatten().any(|s| s.pending_token.is_some());
         let prefill_step = any_prefill && (!any_extend || turn % 2 == 0);
-        let extend_set: Vec<usize> = if prefill_step {
+        let mut extend_set: Vec<usize> = if prefill_step {
             Vec::new()
         } else {
             order
@@ -1918,6 +1918,9 @@ fn scheduler_loop(
                 .take(DECODE_GROUP)
                 .collect()
         };
+        // In slot order, so consecutive steps over the same sequences build the
+        // same batch and the backend reuses its compute graph.
+        extend_set.sort_unstable();
 
         // Draft for every sequence this step extends. The drafter writes its
         // block into the draft context, which is then trimmed back to what the
