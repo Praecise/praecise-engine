@@ -2101,9 +2101,12 @@ fn scheduler_loop(
             .flatten()
             .filter(|s| s.pending_token.is_some())
             .count();
+        // A step holds at most DECODE_GROUP rows, drafted ones included, so a
+        // verified row is computed by the same kernels as a decoded one.
+        let mut rows_left = DECODE_GROUP.saturating_sub(extend_set.len()) as i32;
         if lookup && generating <= spec_max_active(BatchSpeculation::PROMPT_LOOKUP) {
-            for (slot_idx, maybe_seq) in slots.iter_mut().enumerate() {
-                let Some(seq) = maybe_seq.as_mut() else {
+            for &slot_idx in &extend_set {
+                let Some(seq) = slots[slot_idx].as_mut() else {
                     continue;
                 };
                 let Some(id_last) = seq.pending_token else {
@@ -2122,7 +2125,7 @@ fn scheduler_loop(
                     continue;
                 }
                 let room = seq.max_pos - seq.n_past - 1;
-                let n = i32::from(spec_n_max).min(room);
+                let n = i32::from(spec_n_max).min(room).min(rows_left);
                 if n <= 0 {
                     continue;
                 }
@@ -2139,6 +2142,7 @@ fn scheduler_loop(
                     let at = seq.n_past as usize % block.len();
                     block[at] = LlamaToken((block[at].0 + 1) % n_vocab);
                 }
+                rows_left -= drafts[slot_idx].len() as i32;
             }
         }
         if let Some(sp) = spec.as_mut().filter(|_| generating <= spec_max_active(spec_type.unwrap_or(0))) {
@@ -2153,9 +2157,10 @@ fn scheduler_loop(
                 }
                 // Leave room for the pending token and stay under the ceiling.
                 let room = seq.max_pos - seq.n_past - 1;
-                let n = i32::from(spec_n_max).min(room);
+                let n = i32::from(spec_n_max).min(room).min(rows_left);
                 if n > 0 && sp.request(seq.seq_id, n, seq.n_past, id_last, &seq.resident).is_ok() {
                     asked = true;
+                    rows_left -= n;
                 }
             }
             if asked {
