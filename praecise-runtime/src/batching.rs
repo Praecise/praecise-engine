@@ -845,14 +845,29 @@ struct CachedPrefix {
     checkpoints: CheckpointStore<llama_cpp_2::SeqState>,
     /// Whose prompt filled this cache.
     namespace: Namespace,
+    /// Positions at the start of `ids` that were prefilled as prompt, as
+    /// opposed to generated one token at a time.
+    prompt_len: usize,
     /// Scheduler tick of the last request served from this slot, for
     /// evicting the least recently used idle prefix first.
     last_used: u64,
 }
 
 impl CachedPrefix {
+    /// How much of a prompt sharing `shared` positions with this cache can be
+    /// served from it: only positions prefilled as prompt, and only whole
+    /// PREFILL_CHUNK chunks of them. A request prefilled from there on is cut
+    /// into the same chunks as one prefilled from zero, so it decodes the same
+    /// tokens with or without the cache. Positions that were generated one at a
+    /// time hold values a prompt chunk computes differently, and are prefilled
+    /// again.
+    fn reusable(&self, shared: usize) -> usize {
+        shared.min(self.prompt_len) / PREFILL_CHUNK * PREFILL_CHUNK
+    }
+
     /// The slot's KV was dropped: nothing it recorded describes the cache now.
     fn forget(&mut self) {
+        self.prompt_len = 0;
         self.ids.clear();
         self.spans.clear();
         self.checkpoints.clear();
@@ -860,6 +875,7 @@ impl CachedPrefix {
 
     /// Keep only the first `n` identity positions (and what describes them).
     fn truncate(&mut self, n: usize) {
+        self.prompt_len = self.prompt_len.min(n);
         self.ids.truncate(n);
         self.spans.retain(|s| s.at + s.len <= n);
         self.checkpoints.truncate_after(n);
@@ -2487,6 +2503,7 @@ fn finalize_and_free(
         // prompt exactly as it was prefilled (media included, by content), then
         // every generated token that reached KV.
         let prompt_len = seq.prompt_ids.len();
+        c.prompt_len = prompt_len;
         c.ids.clear();
         c.ids.extend_from_slice(&seq.prompt_ids);
         c.ids.extend(seq.resident.get(prompt_len..).unwrap_or_default().iter().map(|t| crate::prefix_cache::text_id(t.0)));
@@ -2836,7 +2853,7 @@ fn choose_slot(free: &[bool], cached: &[CachedPrefix], kind: Reuse, namespace: N
         if c.namespace != namespace || c.ids.is_empty() {
             return 0;
         }
-        let shared = crate::prefix_cache::snap_out_of_media(spans, crate::prefix_cache::shared_prefix(&c.ids, ids));
+        let shared = c.reusable(crate::prefix_cache::snap_out_of_media(spans, crate::prefix_cache::shared_prefix(&c.ids, ids)));
         crate::prefix_cache::plan_rewind(kind, c.ids.len(), shared, &c.checkpoints.positions(), i64::MIN).reused()
     };
     let candidates = || (0..free.len()).filter(|&i| free[i]);
@@ -2922,10 +2939,10 @@ fn admit(
     let namespace = Namespace::of(req.config.cache_salt.as_deref());
     let slot_idx = choose_slot(&free, cached, policy.kind, namespace, &staged.ids, &staged.spans)?;
     let shared = if cached[slot_idx].namespace == namespace {
-        crate::prefix_cache::snap_out_of_media(
+        cached[slot_idx].reusable(crate::prefix_cache::snap_out_of_media(
             &staged.spans,
             crate::prefix_cache::shared_prefix(&cached[slot_idx].ids, &staged.ids),
-        )
+        ))
     } else {
         0
     };
@@ -3298,17 +3315,33 @@ fn render_prompt(
 mod prefix_tests {
     use super::*;
 
+    /// Each value stands for a whole prompt chunk of PREFILL_CHUNK positions,
+    /// the unit a cached prefix is reused in.
     fn ids(v: &[i32]) -> Vec<PrefixId> {
-        v.iter().map(|t| crate::prefix_cache::text_id(*t)).collect()
+        v.iter()
+            .flat_map(|t| std::iter::repeat_n(crate::prefix_cache::text_id(*t), PREFILL_CHUNK))
+            .collect()
     }
 
     fn slot_with(v: &[i32], namespace: Namespace, last_used: u64) -> CachedPrefix {
         CachedPrefix {
             ids: ids(v),
+            prompt_len: v.len() * PREFILL_CHUNK,
             namespace,
             last_used,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_prefix_is_reused_in_whole_prompt_chunks_only() {
+        let mut c = slot_with(&[1, 2, 3], Namespace::default(), 0);
+        assert_eq!(c.reusable(3 * PREFILL_CHUNK), 3 * PREFILL_CHUNK);
+        assert_eq!(c.reusable(2 * PREFILL_CHUNK + 7), 2 * PREFILL_CHUNK);
+        assert_eq!(c.reusable(PREFILL_CHUNK - 1), 0);
+        // Generated positions past the prompt are never reused.
+        c.prompt_len = PREFILL_CHUNK + 3;
+        assert_eq!(c.reusable(3 * PREFILL_CHUNK), PREFILL_CHUNK);
     }
 
     fn pick(cached: &[CachedPrefix], free: &[bool], prompt: &[i32]) -> usize {
