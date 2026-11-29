@@ -36,6 +36,10 @@
   video and audio) now runs. The encoder reads the graph's own declared inputs and feeds an empty `[0, dim]` tensor
   to each media-feature input (`image_features`, `video_features`, `audio_features`). Proven on the real export:
   a text-only call returns 768 dimensions.
+  Each such input is read off the graph as declared: element type float32, int64, int32, uint8 or bool, with
+  dynamic dimensions zero and static ones as declared (`[num_image_tokens, 512]` becomes `[0, 512]`). Any other
+  element type, or an input that is not a tensor, is refused when the model loads, naming the input. A test builds
+  a graph with such an input, and another runs the real export when a bundle is present (it is skipped otherwise).
 
 - FLUX 3 Image Klein (`praecise_diffusion::flux3::image::Flux3Image`):
   text-to-image and editing from up to ten references, distilled (flow map,
