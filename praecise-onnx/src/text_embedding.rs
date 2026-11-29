@@ -414,6 +414,12 @@ mod onnx_backend {
         /// read off the graph's own declared static shape — never guessed
         /// or hardcoded to one model. `None` iff `past_kv_names` is empty.
         kv_shape: Option<(usize, usize)>,
+        /// Inputs the text path does not feed, declared by a graph that serves
+        /// more than text (EmbeddingGemma 2 takes `image_features` and the
+        /// like for its other modalities). ONNX Runtime wants every declared
+        /// input fed, so each gets an empty tensor of its declared type: the
+        /// dynamic dimensions are zero, the static ones as declared.
+        absent_inputs: Vec<AbsentInput>,
     }
 
     impl GenericTextEncoder {
@@ -437,7 +443,11 @@ mod onnx_backend {
             let session = crate::session::build_onnx_session(onnx_path.as_ref(), "model")?;
 
             // Introspect inputs.
-            let input_names: Vec<String> = session.inputs().iter().map(|i| i.name().to_string()).collect();
+            let input_names: Vec<String> = session
+                .inputs()
+                .iter()
+                .map(|i| i.name().to_string())
+                .collect();
             let input_ids_name = pick_input(&input_names, &["input_ids"]).ok_or_else(|| {
                 Error::InvalidModel("ONNX model is missing 'input_ids' input".to_string())
             })?;
@@ -485,11 +495,30 @@ mod onnx_backend {
                 )));
             }
 
+            // Every other declared input belongs to a modality this path
+            // does not carry; read its type and shape off the graph.
+            let mut absent_inputs: Vec<AbsentInput> = Vec::new();
+            for input in session.inputs() {
+                let name = input.name();
+                let known = [&input_ids_name, &attention_mask_name]
+                    .into_iter()
+                    .chain(position_ids_name.iter())
+                    .chain(token_type_ids_name.iter())
+                    .any(|n| n == name)
+                    || past_kv_names.iter().any(|(k, v)| k == name || v == name);
+                if !known {
+                    absent_inputs.push(AbsentInput::from_declared(name, input.dtype())?);
+                }
+            }
+
             // Introspect outputs. Prefer `sentence_embedding` when the
             // family asks for it; otherwise read `last_hidden_state` and
             // pool here.
-            let output_names: Vec<String> =
-                session.outputs().iter().map(|o| o.name().to_string()).collect();
+            let output_names: Vec<String> = session
+                .outputs()
+                .iter()
+                .map(|o| o.name().to_string())
+                .collect();
             let (output_name, output_is_pooled) = match family {
                 TextEncoderFamily::SentenceEmbedding => {
                     let n =
@@ -556,6 +585,7 @@ mod onnx_backend {
                 output_is_pooled,
                 past_kv_names,
                 kv_shape,
+                absent_inputs,
             })
         }
 
@@ -685,6 +715,9 @@ mod onnx_backend {
                         Error::InferenceError(format!("ORT tensor token_type_ids: {}", e))
                     })?;
                     feed.push((name.clone(), t.into()));
+                }
+                for absent in &self.absent_inputs {
+                    feed.push((absent.name.clone(), absent.empty_value()?));
                 }
                 if let Some(empty) = &empty_past_kv {
                     for (key_name, value_name) in &self.past_kv_names {
@@ -883,6 +916,84 @@ mod onnx_backend {
         }
     }
 
+    /// An input of a multimodal graph that a text request leaves empty.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct AbsentInput {
+        pub(super) name: String,
+        pub(super) element: AbsentElement,
+        pub(super) dims: Vec<usize>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum AbsentElement {
+        F32,
+        I64,
+        I32,
+        U8,
+        Bool,
+    }
+
+    /// The extents of an empty tensor of a declared shape: a dynamic
+    /// dimension (negative, or unknown) is zero, a static one stays.
+    pub(super) fn empty_dims(shape: &[i64]) -> Vec<usize> {
+        shape
+            .iter()
+            .map(|d| usize::try_from(*d).unwrap_or(0))
+            .collect()
+    }
+
+    impl AbsentInput {
+        fn from_declared(name: &str, dtype: &ValueType) -> Result<Self> {
+            let ValueType::Tensor { ty, shape, .. } = dtype else {
+                return Err(Error::InvalidModel(format!(
+                    "ONNX input '{name}' is not one the text path feeds and is not a tensor"
+                )));
+            };
+            let element = match ty {
+                ort::value::TensorElementType::Float32 => AbsentElement::F32,
+                ort::value::TensorElementType::Int64 => AbsentElement::I64,
+                ort::value::TensorElementType::Int32 => AbsentElement::I32,
+                ort::value::TensorElementType::Uint8 => AbsentElement::U8,
+                ort::value::TensorElementType::Bool => AbsentElement::Bool,
+                other => {
+                    return Err(Error::InvalidModel(format!(
+                        "ONNX input '{name}' has element type {other:?}, which the text path cannot leave empty"
+                    )));
+                }
+            };
+            Ok(Self {
+                name: name.to_string(),
+                element,
+                dims: empty_dims(shape),
+            })
+        }
+
+        fn empty_value(&self) -> Result<ort::session::SessionInputValue<'static>> {
+            let fail =
+                |e: ort::Error| Error::InferenceError(format!("ORT tensor {}: {e}", self.name));
+            let shape = ndarray::IxDyn(&self.dims);
+            Ok(match self.element {
+                AbsentElement::F32 => Tensor::from_array(ndarray::ArrayD::<f32>::zeros(shape))
+                    .map_err(fail)?
+                    .into(),
+                AbsentElement::I64 => Tensor::from_array(ndarray::ArrayD::<i64>::zeros(shape))
+                    .map_err(fail)?
+                    .into(),
+                AbsentElement::I32 => Tensor::from_array(ndarray::ArrayD::<i32>::zeros(shape))
+                    .map_err(fail)?
+                    .into(),
+                AbsentElement::U8 => Tensor::from_array(ndarray::ArrayD::<u8>::zeros(shape))
+                    .map_err(fail)?
+                    .into(),
+                AbsentElement::Bool => {
+                    Tensor::from_array(ndarray::ArrayD::<bool>::from_elem(shape, false))
+                        .map_err(fail)?
+                        .into()
+                }
+            })
+        }
+    }
+
     /// Pick the first matching name from `candidates` that appears in
     /// `available`. Returns `None` if no candidate matches.
     fn pick_input(available: &[String], candidates: &[&str]) -> Option<String> {
@@ -902,6 +1013,13 @@ pub use onnx_backend::GenericTextEncoder;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_input_keeps_static_extents_and_zeroes_dynamic_ones() {
+        assert_eq!(onnx_backend::empty_dims(&[-1, 768]), vec![0, 768]);
+        assert_eq!(onnx_backend::empty_dims(&[1, -1, 3, 0]), vec![1, 0, 3, 0]);
+        assert!(onnx_backend::empty_dims(&[]).is_empty());
+    }
 
     #[test]
     fn instruct_query_prefixes_only_the_query_role() {
