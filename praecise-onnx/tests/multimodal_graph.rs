@@ -186,3 +186,41 @@ fn a_text_request_runs_a_graph_that_declares_inputs_for_other_modalities() {
         "the extra input changes nothing"
     );
 }
+
+/// The real EmbeddingGemma 2 export declares `image_features`,
+/// `video_features` and `audio_features` as float32 [num_*_tokens, 512] beside
+/// the text inputs. Runs when a bundle (`onnx/model.onnx` and `tokenizer.json`)
+/// is at `PRAECISE_EMBEDDINGGEMMA2_BUNDLE` or the testnet models directory.
+#[test]
+fn the_real_embeddinggemma2_export_embeds_text() {
+    let dir = std::env::var("PRAECISE_EMBEDDINGGEMMA2_BUNDLE")
+        .unwrap_or_else(|_| "/var/lib/tenzro-testnet/models/embeddinggemma-2-bundle".into());
+    let dir = std::path::Path::new(&dir);
+    let (onnx, tok) = (dir.join("onnx/model.onnx"), dir.join("tokenizer.json"));
+    if !onnx.exists() || !tok.exists() {
+        eprintln!("skipped: no EmbeddingGemma 2 bundle at {}", dir.display());
+        return;
+    }
+    install(
+        OnnxSettings::resolve(&OnnxConfig::default(), 4),
+        Gpus::default(),
+    );
+    let enc = GenericTextEncoder::from_onnx(
+        onnx,
+        tok,
+        TextEncoderFamily::SentenceEmbedding,
+        EmbeddingTemplate::GemmaTask {
+            default_task: "search result".into(),
+        },
+        768,
+        256,
+    )
+    .unwrap();
+    let out = enc
+        .embed(&["hello world".into()], &TextEmbedConfig::default())
+        .unwrap();
+    assert_eq!(out.embeddings.len(), 1);
+    assert_eq!(out.embeddings[0].len(), 768);
+    assert!(out.embeddings[0].iter().all(|x| x.is_finite()));
+    assert!(out.embeddings[0].iter().any(|x| *x != 0.0));
+}
