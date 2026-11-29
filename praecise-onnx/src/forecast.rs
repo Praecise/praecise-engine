@@ -289,7 +289,11 @@ mod onnx_backend {
                     )));
                 }
             }
-            if !session.outputs().iter().any(|o| o.name() == "quantile_preds") {
+            if !session
+                .outputs()
+                .iter()
+                .any(|o| o.name() == "quantile_preds")
+            {
                 let found: Vec<&str> = session.outputs().iter().map(|o| o.name()).collect();
                 return Err(Error::InvalidModel(format!(
                     "not a Chronos-2 graph: missing output 'quantile_preds'; found {found:?}"
@@ -551,7 +555,7 @@ mod onnx_backend {
                     "not a grouped t0 graph: missing output 'quantiles'; found {found:?}"
                 )));
             }
-            if max_horizon == 0 || max_horizon % T0_HORIZON_MULTIPLE != 0 {
+            if max_horizon == 0 || !max_horizon.is_multiple_of(T0_HORIZON_MULTIPLE) {
                 return Err(Error::InvalidModel(format!(
                     "max_horizon {max_horizon} is not a positive multiple of {T0_HORIZON_MULTIPLE}"
                 )));

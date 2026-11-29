@@ -190,7 +190,11 @@ fn no_provider(facts: &ProviderFacts, vendor: &str, feature: &str, build: &str) 
             "this machine has {article} {vendor} GPU but this binary was built without the \
              `{feature}` feature, so its ONNX runtimes cannot use it; install the {build} build, \
              or one with the `directml` or `webgpu` feature",
-            article = if vendor.starts_with(['A', 'I']) { "an" } else { "a" },
+            article = if vendor.starts_with(['A', 'I']) {
+                "an"
+            } else {
+                "a"
+            },
         )
     }
 }
@@ -230,12 +234,18 @@ fn plan_npu(facts: &ProviderFacts) -> std::result::Result<Accelerator, String> {
         };
     }
     Err(match (facts.intel_npu, facts.amd_npu, facts.qualcomm_npu) {
-        (true, _, _) => "the neural processor was asked for and this machine has an Intel NPU, \
-                         but this binary was built without the `openvino` feature",
-        (_, true, _) => "the neural processor was asked for and this machine has an AMD NPU, \
-                         but this binary was built without the `vitis` feature",
-        (_, _, true) => "the neural processor was asked for and this machine has a Qualcomm NPU, \
-                         but this binary was built without the `qnn` feature",
+        (true, _, _) => {
+            "the neural processor was asked for and this machine has an Intel NPU, \
+                         but this binary was built without the `openvino` feature"
+        }
+        (_, true, _) => {
+            "the neural processor was asked for and this machine has an AMD NPU, \
+                         but this binary was built without the `vitis` feature"
+        }
+        (_, _, true) => {
+            "the neural processor was asked for and this machine has a Qualcomm NPU, \
+                         but this binary was built without the `qnn` feature"
+        }
         _ => "the neural processor was asked for but this machine has none",
     }
     .to_string())
@@ -474,12 +484,19 @@ mod tests {
             ..ProviderFacts::default()
         };
         let cause = plan_providers(&machine).unwrap_err();
-        assert!(cause.contains("an Intel GPU") && cause.contains("`openvino` feature"), "{cause}");
+        assert!(
+            cause.contains("an Intel GPU") && cause.contains("`openvino` feature"),
+            "{cause}"
+        );
         let built = ProviderFacts {
             openvino_build: true,
             ..machine
         };
-        assert!(plan_providers(&built).unwrap_err().contains("no OpenVINO execution provider"));
+        assert!(
+            plan_providers(&built)
+                .unwrap_err()
+                .contains("no OpenVINO execution provider")
+        );
         let listed = ProviderFacts {
             openvino_provider: true,
             ..built
@@ -500,7 +517,11 @@ mod tests {
             huawei_npu: true,
             ..ProviderFacts::default()
         };
-        assert!(plan_providers(&ascend).unwrap_err().contains("without the `cann` feature"));
+        assert!(
+            plan_providers(&ascend)
+                .unwrap_err()
+                .contains("without the `cann` feature")
+        );
         let ascend = ProviderFacts {
             cann_build: true,
             cann_provider: true,
@@ -512,18 +533,41 @@ mod tests {
     #[test]
     fn a_portable_provider_serves_a_gpu_whose_own_feature_is_not_built() {
         for gpu in [
-            ProviderFacts { cuda_gpu: true, ..ProviderFacts::default() },
-            ProviderFacts { amd_gpu: true, ..ProviderFacts::default() },
-            ProviderFacts { intel_gpu: true, ..ProviderFacts::default() },
-            ProviderFacts { qualcomm_gpu: true, ..ProviderFacts::default() },
+            ProviderFacts {
+                cuda_gpu: true,
+                ..ProviderFacts::default()
+            },
+            ProviderFacts {
+                amd_gpu: true,
+                ..ProviderFacts::default()
+            },
+            ProviderFacts {
+                intel_gpu: true,
+                ..ProviderFacts::default()
+            },
+            ProviderFacts {
+                qualcomm_gpu: true,
+                ..ProviderFacts::default()
+            },
         ] {
-            let webgpu = ProviderFacts { webgpu_build: true, webgpu_provider: true, ..gpu };
+            let webgpu = ProviderFacts {
+                webgpu_build: true,
+                webgpu_provider: true,
+                ..gpu
+            };
             assert_eq!(plan_providers(&webgpu), Ok(vec![Accelerator::WebGpu]));
             // DirectML leads WebGPU where both are built
-            let both = ProviderFacts { directml_build: true, directml_provider: true, ..webgpu };
+            let both = ProviderFacts {
+                directml_build: true,
+                directml_provider: true,
+                ..webgpu
+            };
             assert_eq!(plan_providers(&both), Ok(vec![Accelerator::DirectMl]));
             // a portable feature the linked runtime does not carry is no provider
-            let unlisted = ProviderFacts { webgpu_build: true, ..gpu };
+            let unlisted = ProviderFacts {
+                webgpu_build: true,
+                ..gpu
+            };
             assert!(plan_providers(&unlisted).is_err());
         }
         // the vendor's own provider still leads when it is built
@@ -537,7 +581,11 @@ mod tests {
         };
         assert_eq!(plan_providers(&nvidia), Ok(vec![Accelerator::Cuda]));
         // without a GPU a portable build plans nothing
-        let none = ProviderFacts { webgpu_build: true, webgpu_provider: true, ..ProviderFacts::default() };
+        let none = ProviderFacts {
+            webgpu_build: true,
+            webgpu_provider: true,
+            ..ProviderFacts::default()
+        };
         assert_eq!(plan_providers(&none), Ok(Vec::new()));
     }
 
@@ -551,7 +599,10 @@ mod tests {
             ..ProviderFacts::default()
         };
         assert_eq!(plan_providers(&laptop), Ok(vec![Accelerator::OpenVinoGpu]));
-        let asked = ProviderFacts { npu: true, ..laptop };
+        let asked = ProviderFacts {
+            npu: true,
+            ..laptop
+        };
         assert_eq!(
             plan_providers(&asked),
             Ok(vec![Accelerator::OpenVinoNpu, Accelerator::OpenVinoGpu])
@@ -586,26 +637,64 @@ mod tests {
 
     #[test]
     fn asking_for_a_neural_processor_that_cannot_be_used_refuses() {
-        let none = ProviderFacts { npu: true, ..ProviderFacts::default() };
-        assert!(plan_providers(&none).unwrap_err().contains("this machine has none"));
-        let unbuilt = ProviderFacts { npu: true, amd_npu: true, ..ProviderFacts::default() };
-        assert!(plan_providers(&unbuilt).unwrap_err().contains("without the `vitis` feature"));
-        let unlisted = ProviderFacts { npu: true, intel_npu: true, openvino_build: true, ..ProviderFacts::default() };
-        assert!(plan_providers(&unlisted).unwrap_err().contains("no OpenVINO execution provider"));
+        let none = ProviderFacts {
+            npu: true,
+            ..ProviderFacts::default()
+        };
+        assert!(
+            plan_providers(&none)
+                .unwrap_err()
+                .contains("this machine has none")
+        );
+        let unbuilt = ProviderFacts {
+            npu: true,
+            amd_npu: true,
+            ..ProviderFacts::default()
+        };
+        assert!(
+            plan_providers(&unbuilt)
+                .unwrap_err()
+                .contains("without the `vitis` feature")
+        );
+        let unlisted = ProviderFacts {
+            npu: true,
+            intel_npu: true,
+            openvino_build: true,
+            ..ProviderFacts::default()
+        };
+        assert!(
+            plan_providers(&unlisted)
+                .unwrap_err()
+                .contains("no OpenVINO execution provider")
+        );
     }
 
     #[test]
     fn the_machine_names_its_accelerators() {
         use praecise_hardware::Accelerator as Device;
         let machine = Machine::with([
-            Device { vendor: Vendor::Amd, kind: Kind::Gpu },
-            Device { vendor: Vendor::Amd, kind: Kind::Npu },
-            Device { vendor: Vendor::Huawei, kind: Kind::Npu },
+            Device {
+                vendor: Vendor::Amd,
+                kind: Kind::Gpu,
+            },
+            Device {
+                vendor: Vendor::Amd,
+                kind: Kind::Npu,
+            },
+            Device {
+                vendor: Vendor::Huawei,
+                kind: Kind::Npu,
+            },
         ]);
         let gpus = Gpus::from(&machine);
         assert_eq!(
             gpus,
-            Gpus { amd: true, amd_npu: true, huawei: true, ..Gpus::default() }
+            Gpus {
+                amd: true,
+                amd_npu: true,
+                huawei: true,
+                ..Gpus::default()
+            }
         );
         assert_eq!(Gpus::from(&Machine::cpu_only()), Gpus::default());
     }

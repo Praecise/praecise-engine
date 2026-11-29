@@ -209,14 +209,24 @@ mod onnx_backend {
         ///
         /// # Errors
         /// When `rgb` does not hold `width * height` pixels, or inference fails.
-        pub fn detect_rgb(&self, rgb: &[u8], width: u32, height: u32, score_threshold: f32) -> Result<DetectResult> {
+        pub fn detect_rgb(
+            &self,
+            rgb: &[u8],
+            width: u32,
+            height: u32,
+            score_threshold: f32,
+        ) -> Result<DetectResult> {
             let start = Instant::now();
             let arr = preprocess_rgb(self.family, self.input_size, rgb, width, height)?;
             let image_tensor = Tensor::from_array(arr)
                 .map_err(|e| Error::InferenceError(format!("ORT tensor: {}", e)))?;
             let detections = match self.family {
-                DetrFamily::RfDetr => self.run_rfdetr(image_tensor, width, height, score_threshold)?,
-                DetrFamily::DFine => self.run_dfine(image_tensor, width, height, score_threshold)?,
+                DetrFamily::RfDetr => {
+                    self.run_rfdetr(image_tensor, width, height, score_threshold)?
+                }
+                DetrFamily::DFine => {
+                    self.run_dfine(image_tensor, width, height, score_threshold)?
+                }
             };
             Ok(DetectResult {
                 detections,
@@ -247,7 +257,11 @@ mod onnx_backend {
             DetrFamily::RfDetr => (IMAGENET_MEAN, IMAGENET_STD),
             DetrFamily::DFine => ([0.0; 3], [1.0; 3]),
         };
-        let scale = [1.0 / (255.0 * std[0]), 1.0 / (255.0 * std[1]), 1.0 / (255.0 * std[2])];
+        let scale = [
+            1.0 / (255.0 * std[0]),
+            1.0 / (255.0 * std[1]),
+            1.0 / (255.0 * std[2]),
+        ];
         let offset = [mean[0] / std[0], mean[1] / std[1], mean[2] / std[2]];
         // source pixels and weight for each output column or row, pixel centres aligned
         let taps = |n_out: usize, n_in: usize| -> Vec<(usize, usize, f32)> {

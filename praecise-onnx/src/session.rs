@@ -43,6 +43,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+use ort::environment::Environment;
 #[cfg(feature = "cann")]
 use ort::ep::CANN;
 #[cfg(feature = "coreml")]
@@ -59,10 +60,9 @@ use ort::ep::QNN;
 use ort::ep::Vitis;
 #[cfg(feature = "webgpu")]
 use ort::ep::WebGPU;
+use ort::ep::{CPU, ExecutionProvider};
 #[cfg(feature = "cuda")]
 use ort::ep::{CUDA, TensorRT};
-use ort::ep::{CPU, ExecutionProvider};
-use ort::environment::Environment;
 use ort::session::Session;
 use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use serde::{Deserialize, Serialize};
@@ -168,8 +168,7 @@ pub fn settings() -> OnnxSettings {
 /// Whether the linked ONNX Runtime lists the provider `P`.
 #[allow(dead_code)]
 fn provider_listed<P: ExecutionProvider>() -> std::result::Result<bool, String> {
-    P::is_available()
-        .map_err(|e| format!("could not list ONNX Runtime execution providers: {e}"))
+    P::is_available().map_err(|e| format!("could not list ONNX Runtime execution providers: {e}"))
 }
 
 /// Whether the TensorRT runtime library can be loaded by this process.
@@ -313,13 +312,21 @@ fn register(
         #[cfg(feature = "rocm")]
         Accelerator::MiGraphX => MIGraphX::default().register(builder),
         #[cfg(feature = "openvino")]
-        Accelerator::OpenVinoGpu => OpenVINO::default().with_device_type("GPU").register(builder),
+        Accelerator::OpenVinoGpu => OpenVINO::default()
+            .with_device_type("GPU")
+            .register(builder),
         #[cfg(feature = "openvino")]
-        Accelerator::OpenVinoNpu => OpenVINO::default().with_device_type("NPU").register(builder),
+        Accelerator::OpenVinoNpu => OpenVINO::default()
+            .with_device_type("NPU")
+            .register(builder),
         #[cfg(feature = "qnn")]
-        Accelerator::QnnGpu => QNN::default().with_backend_path(qnn_backend("QnnGpu")).register(builder),
+        Accelerator::QnnGpu => QNN::default()
+            .with_backend_path(qnn_backend("QnnGpu"))
+            .register(builder),
         #[cfg(feature = "qnn")]
-        Accelerator::QnnHtp => QNN::default().with_backend_path(qnn_backend("QnnHtp")).register(builder),
+        Accelerator::QnnHtp => QNN::default()
+            .with_backend_path(qnn_backend("QnnHtp"))
+            .register(builder),
         #[cfg(feature = "cann")]
         Accelerator::Cann => CANN::default().register(builder),
         #[cfg(feature = "vitis")]
@@ -337,7 +344,6 @@ fn register(
             other.name()
         ))),
     }
-    .map_err(ort::Error::from)
 }
 
 /// A session builder with Level3 graph optimizations, the thread bounds in
@@ -351,7 +357,8 @@ fn register(
 /// DirectML supports neither memory-pattern planning nor parallel graph
 /// execution, so a session that registers it (`directml`) turns both off.
 fn session_builder(settings: &OnnxSettings, directml: bool) -> Result<SessionBuilder> {
-    let builder_error = |e: &dyn std::fmt::Display| Error::InvalidModel(format!("ORT session builder: {e}"));
+    let builder_error =
+        |e: &dyn std::fmt::Display| Error::InvalidModel(format!("ORT session builder: {e}"));
     let mut builder = Session::builder(ort_environment()?)
         .map_err(|e| builder_error(&e))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
@@ -415,7 +422,10 @@ mod tests {
 
     #[test]
     fn the_admission_check_runs_before_the_load() {
-        install(OnnxSettings::resolve(&OnnxConfig::default(), 4), Gpus::default());
+        install(
+            OnnxSettings::resolve(&OnnxConfig::default(), 4),
+            Gpus::default(),
+        );
         set_admission(refuse_marked);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("refused.onnx");

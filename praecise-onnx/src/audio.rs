@@ -224,7 +224,12 @@ mod preprocessing {
         let in_rate = codec_params
             .sample_rate
             .ok_or_else(|| Error::InferenceError("missing sample_rate".to_string()))?;
-        let channels = codec_params.channels.as_ref().map(|c| c.count()).unwrap_or(1).max(1);
+        let channels = codec_params
+            .channels
+            .as_ref()
+            .map(|c| c.count())
+            .unwrap_or(1)
+            .max(1);
 
         let mut decoder = symphonia::default::get_codecs()
             .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())

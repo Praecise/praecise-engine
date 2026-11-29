@@ -391,8 +391,11 @@ mod onnx_backend {
                 // session — session.outputs() is borrowed immutably, and the
                 // SessionOutputs returned by run() holds the &mut for the rest
                 // of this scope.
-                let output_names: Vec<String> =
-                    session.outputs().iter().map(|o| o.name().to_string()).collect();
+                let output_names: Vec<String> = session
+                    .outputs()
+                    .iter()
+                    .map(|o| o.name().to_string())
+                    .collect();
                 let outputs = session
                     .run(ort::inputs![self.encoder_input_name.as_str() => image_tensor])
                     .map_err(|e| Error::InferenceError(format!("encoder run: {}", e)))?;
