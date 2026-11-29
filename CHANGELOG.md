@@ -32,6 +32,10 @@
   then builds no download path, no TLS stack and no ring.
 
 ### Added
+- `praecise-onnx`: a text request to a multimodal ONNX export (EmbeddingGemma 2: one graph for text, image,
+  video and audio) now runs. The encoder reads the graph's own declared inputs and feeds an empty `[0, dim]` tensor
+  to each media-feature input (`image_features`, `video_features`, `audio_features`). Proven on the real export:
+  a text-only call returns 768 dimensions.
 
 - FLUX 3 Image Klein (`praecise_diffusion::flux3::image::Flux3Image`):
   text-to-image and editing from up to ten references, distilled (flow map,
