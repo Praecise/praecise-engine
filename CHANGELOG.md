@@ -32,6 +32,18 @@
   then builds no download path, no TLS stack and no ring.
 
 ### Added
+- `praecise-onnx`: Chronos-2 reads covariates whose values are known ahead of time (a holiday, a planned event).
+  `ForecastModel::forecast_with_known_future(history, covariates, known_future, config)` and `takes_known_future()`;
+  a forecaster that does not read them refuses. A known covariate is carried forward at its last known value over
+  the rest of the graph's fixed 672-step window: with the tail masked, both published graphs were measured to
+  forecast as though told nothing. Proven on the real exports (`chronos-2-small.onnx` and `chronos-2.onnx`): on a
+  switch known to turn on for 16 steps and off for 16, the mean absolute error falls from 19.7 to 0.30 (small) and
+  from 20.0 to 0.38 (full).
+- `praecise-onnx`: Chronos-2's head is read by its own levels. The full graph (`OpenSTEF/chronos-2-onnx`) answers
+  with 21 quantile rows, the small one with 13; the adapter had the small one's table only, so the full graph's rows
+  were labelled with the wrong levels and its 0.3 quantile was returned as the point forecast. The table is now
+  chosen by the rows the graph answered with, the median is found by its level, and an unknown head is refused.
+  **A caller that corrected for this itself (by relabelling a 21-row band) should stop when it takes this version.**
 - `praecise-onnx`: a text request to a multimodal ONNX export (EmbeddingGemma 2: one graph for text, image,
   video and audio) now runs. The encoder reads the graph's own declared inputs and feeds an empty `[0, dim]` tensor
   to each media-feature input (`image_features`, `video_features`, `audio_features`). Proven on the real export:

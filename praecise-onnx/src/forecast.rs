@@ -104,6 +104,32 @@ pub trait ForecastModel: Send + Sync {
             "this forecaster does not read covariates".to_string(),
         ))
     }
+
+    /// Whether the model reads values of a covariate that are known ahead of
+    /// time (a holiday, a planned event, a price already set) for the steps
+    /// being forecast.
+    fn takes_known_future(&self) -> bool {
+        false
+    }
+
+    /// Forecast `history` with covariates whose values over the forecast steps
+    /// are already known. `covariates[i]` is the covariate's past (oldest
+    /// first, aligned with `history` at the newest sample) and
+    /// `known_future[i]` its values for the steps after it, first step first:
+    /// as many as are known, or empty when none are. The two lists are the
+    /// same length. Refused by a model that does not read them; see
+    /// [`takes_known_future`](Self::takes_known_future).
+    fn forecast_with_known_future(
+        &self,
+        _history: &[f32],
+        _covariates: &[Vec<f32>],
+        _known_future: &[Vec<f32>],
+        _config: &ForecastConfig,
+    ) -> Result<ForecastResult> {
+        Err(Error::InvalidModel(
+            "this forecaster does not read covariates known ahead of time".to_string(),
+        ))
+    }
 }
 
 mod onnx_backend {
@@ -231,7 +257,9 @@ mod onnx_backend {
     /// | `future_covariates` | f32 | `[batch, 672]` |
     /// | `future_covariates_mask` | f32 | `[batch, 672]` |
     ///
-    /// Output `quantile_preds` is `[batch, 13, 672]`.
+    /// Output `quantile_preds` is `[batch, 13, 672]` for the small graph and
+    /// `[batch, 21, 672]` for the full one (`OpenSTEF/chronos-2-onnx`); see
+    /// [`chronos2_head`].
     ///
     /// Two of those are easy to get wrong. `attention_mask` is **float**, not
     /// the int64 every other transformer export uses. And the covariate
@@ -256,17 +284,37 @@ mod onnx_backend {
     /// with a shape-mismatch error rather than anything forecast-shaped.
     const CHRONOS2_INPUT_PATCH: usize = 16;
 
-    /// Quantile levels the head emits, in order.
-    const CHRONOS2_QUANTILES: [f32; 13] = [
+    /// Quantile levels the small graph's head emits, in order (13 rows).
+    const CHRONOS2_QUANTILES_SMALL: [f32; 13] = [
         0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99,
     ];
 
-    /// Index of the median in [`CHRONOS2_QUANTILES`].
+    /// Quantile levels the full graph's head emits, in order (21 rows), read
+    /// off `OpenSTEF/chronos-2-onnx`'s metadata sidecar and its output shape.
+    const CHRONOS2_QUANTILES_FULL: [f32; 21] = [
+        0.01, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75,
+        0.8, 0.85, 0.9, 0.95, 0.99,
+    ];
+
+    /// The levels of a head with `rows` quantile rows, and which row is the
+    /// median. `None` for a head whose levels are not known here.
     ///
-    /// Named rather than computed as `len / 2`: that happens to be 6 here, and
-    /// would keep being 6 for a head whose levels were not centred on 0.5,
-    /// which is how a point forecast quietly becomes a different quantile.
-    const CHRONOS2_MEDIAN_IDX: usize = 6;
+    /// The two published graphs differ: the small one has 13 rows with the
+    /// median seventh, the full one 21 with the median eleventh. Reading the
+    /// full graph with the small one's table labels its rows with the wrong
+    /// levels and returns its 0.3 quantile as the point forecast, a plausible
+    /// series that is low everywhere. So the table is chosen by the number of
+    /// rows the graph actually answered with, the median is found by its
+    /// level and not by a fixed index, and an unknown head is refused.
+    pub(crate) fn chronos2_head(rows: usize) -> Option<(&'static [f32], usize)> {
+        let levels: &'static [f32] = match rows {
+            13 => &CHRONOS2_QUANTILES_SMALL,
+            21 => &CHRONOS2_QUANTILES_FULL,
+            _ => return None,
+        };
+        let median = levels.iter().position(|l| (*l - 0.5).abs() < 1e-6)?;
+        Some((levels, median))
+    }
 
     impl Chronos2Forecast {
         /// Load the graph and check it is the shape this adapter expects.
@@ -345,10 +393,85 @@ mod onnx_backend {
     }
 
     impl Chronos2Forecast {
+        /// The `future_covariates` tensor and its mask for a group of `batch`
+        /// rows. A row with nothing known ahead (the target, a covariate known
+        /// only up to now) is zero under a zero mask, which the graph reads as
+        /// "not known". A row with known values holds them from the first
+        /// forecast step and then **its last known value to the end of the
+        /// graph's window**, all under a mask of 1. The values are passed as
+        /// given: the graph scales each row by its own context.
+        ///
+        /// Why the tail is carried forward and not masked: the graph always
+        /// forecasts its whole 672-step window, and it was measured to all but
+        /// ignore a covariate known for only the start of it. On a switch known
+        /// to turn on for 16 steps and off for the next 16, with the remaining
+        /// 640 masked, both published graphs forecast as though told nothing
+        /// (mean absolute error 19 to 20 against a truth of 100 and 140); with
+        /// the tail carried forward the error is 0.3 to 0.4. A caller is
+        /// answered only for the steps it asked about, which its known values
+        /// cover or precede, so what the tail says matters only as far as it
+        /// lets the graph trust the row at all.
+        ///
+        /// Refused: a list that is neither empty nor one entry per row, more
+        /// values than the graph's width, and a value that is not finite (the
+        /// reference model reads NaN as "not known"; here that is said by
+        /// leaving the value out, so a NaN is a mistake and not a message).
+        pub(crate) fn known_future_tensors(
+            batch: usize,
+            future: &[&[f32]],
+        ) -> Result<(Array2<f32>, Array2<f32>)> {
+            let mut cov = Array2::<f32>::zeros((batch, CHRONOS2_HORIZON));
+            let mut mask = Array2::<f32>::zeros((batch, CHRONOS2_HORIZON));
+            if future.is_empty() {
+                return Ok((cov, mask));
+            }
+            if future.len() != batch {
+                return Err(Error::InvalidModel(format!(
+                    "known-future values are given for {} rows, the group has {}",
+                    future.len(),
+                    batch
+                )));
+            }
+            for (row, known) in future.iter().enumerate() {
+                if known.len() > CHRONOS2_HORIZON {
+                    return Err(Error::InvalidModel(format!(
+                        "{} known-future values exceed model max {}",
+                        known.len(),
+                        CHRONOS2_HORIZON
+                    )));
+                }
+                for (step, value) in known.iter().enumerate() {
+                    if !value.is_finite() {
+                        return Err(Error::InvalidModel(
+                            "a known-future value is not a finite number".to_string(),
+                        ));
+                    }
+                    cov[[row, step]] = *value;
+                    mask[[row, step]] = 1.0;
+                }
+                if let Some(last) = known.last() {
+                    for step in known.len()..CHRONOS2_HORIZON {
+                        cov[[row, step]] = *last;
+                        mask[[row, step]] = 1.0;
+                    }
+                }
+            }
+            Ok((cov, mask))
+        }
+
         /// Forecast the first of `rows` with the rest as its covariates: every
         /// row goes into one group, so the model attends across them. Rows are
         /// aligned at their newest sample and cut to the shortest.
-        fn run_group(&self, rows: &[&[f32]], config: &ForecastConfig) -> Result<ForecastResult> {
+        ///
+        /// `future[i]` is what is already known of row `i` over the forecast
+        /// steps (empty for the target, and for a covariate known only up to
+        /// now). `future` is empty, or as long as `rows`.
+        fn run_group(
+            &self,
+            rows: &[&[f32]],
+            future: &[&[f32]],
+            config: &ForecastConfig,
+        ) -> Result<ForecastResult> {
             if rows.is_empty() || rows.iter().any(|r| r.is_empty()) {
                 return Err(Error::InvalidModel("history is empty".to_string()));
             }
@@ -389,11 +512,11 @@ mod onnx_backend {
             let groups = Array2::<i64>::zeros((1, batch))
                 .into_shape_with_order(vec![batch])
                 .map_err(|e| Error::InferenceError(format!("group_ids shape: {}", e)))?;
-            // Full-width and all-zero: the graph reshapes these to [B, 42, 16],
-            // so they cannot be empty, and a zero mask says no future values
-            // are known for any row.
-            let cov = Array2::<f32>::zeros((batch, CHRONOS2_HORIZON));
-            let cov_mask = Array2::<f32>::zeros((batch, CHRONOS2_HORIZON));
+            // Full-width always: the graph reshapes these to [B, 42, 16], so they
+            // cannot be empty. The mask is 1 where a row's future value is
+            // known and 0 everywhere else, which is every position when nothing
+            // is known ahead.
+            let (cov, cov_mask) = Self::known_future_tensors(batch, future)?;
 
             let t_context = Tensor::from_array(context)
                 .map_err(|e| Error::InferenceError(format!("ORT tensor context: {}", e)))?;
@@ -441,11 +564,11 @@ mod onnx_backend {
                 )));
             }
             let (q, t) = (*q as usize, *t as usize);
-            if q <= CHRONOS2_MEDIAN_IDX {
+            let Some((levels, median)) = chronos2_head(q) else {
                 return Err(Error::InferenceError(format!(
-                    "output has {q} quantiles, too few to contain the median at index {CHRONOS2_MEDIAN_IDX}"
+                    "output has {q} quantile rows; the heads known here have 13 or 21"
                 )));
-            }
+            };
             let h = t.min(config.horizon);
 
             // Row 0 of the batch (the target) spans `0 .. q * t`; quantile qi
@@ -454,12 +577,12 @@ mod onnx_backend {
             for qi in 0..q {
                 quantiles.push(raw[qi * t..qi * t + h].to_vec());
             }
-            let point = quantiles[CHRONOS2_MEDIAN_IDX].clone();
+            let point = quantiles[median].clone();
 
             Ok(ForecastResult {
                 point,
                 quantiles,
-                quantile_levels: CHRONOS2_QUANTILES[..q.min(CHRONOS2_QUANTILES.len())].to_vec(),
+                quantile_levels: levels.to_vec(),
                 generation_time_ms: start.elapsed().as_millis() as u64,
             })
         }
@@ -467,11 +590,37 @@ mod onnx_backend {
 
     impl ForecastModel for Chronos2Forecast {
         fn forecast(&self, history: &[f32], config: &ForecastConfig) -> Result<ForecastResult> {
-            self.run_group(&[history], config)
+            self.run_group(&[history], &[], config)
         }
 
         fn takes_covariates(&self) -> bool {
             true
+        }
+
+        fn takes_known_future(&self) -> bool {
+            true
+        }
+
+        fn forecast_with_known_future(
+            &self,
+            history: &[f32],
+            covariates: &[Vec<f32>],
+            known_future: &[Vec<f32>],
+            config: &ForecastConfig,
+        ) -> Result<ForecastResult> {
+            if known_future.len() != covariates.len() {
+                return Err(Error::InvalidModel(format!(
+                    "known-future values are given for {} covariates, there are {}",
+                    known_future.len(),
+                    covariates.len()
+                )));
+            }
+            let mut rows: Vec<&[f32]> = vec![history];
+            rows.extend(covariates.iter().map(Vec::as_slice));
+            // The target's own future is what is being forecast: nothing known.
+            let mut future: Vec<&[f32]> = vec![&[]];
+            future.extend(known_future.iter().map(Vec::as_slice));
+            self.run_group(&rows, &future, config)
         }
 
         fn forecast_with_covariates(
@@ -482,7 +631,7 @@ mod onnx_backend {
         ) -> Result<ForecastResult> {
             let mut rows: Vec<&[f32]> = vec![history];
             rows.extend(covariates.iter().map(Vec::as_slice));
-            self.run_group(&rows, config)
+            self.run_group(&rows, &[], config)
         }
 
         fn context_length(&self) -> usize {
@@ -840,6 +989,57 @@ mod onnx_backend {
         // is pure data-shaping, exercised directly.
 
         #[test]
+        fn the_head_is_read_by_its_own_levels() {
+            let (small, m) = chronos2_head(13).unwrap();
+            assert_eq!((small.len(), m, small[m]), (13, 6, 0.5));
+            let (full, m) = chronos2_head(21).unwrap();
+            assert_eq!((full.len(), m, full[m]), (21, 10, 0.5));
+            // The full head's seventh row is its 0.3 quantile, not its median.
+            assert!((full[6] - 0.3).abs() < 1e-6);
+            assert!(chronos2_head(9).is_none());
+            for levels in [small, full] {
+                assert!(levels.windows(2).all(|w| w[0] < w[1]));
+            }
+        }
+
+        #[test]
+        fn nothing_known_ahead_is_a_full_width_zero_mask() {
+            let (cov, mask) = Chronos2Forecast::known_future_tensors(3, &[]).unwrap();
+            assert_eq!(cov.dim(), (3, CHRONOS2_HORIZON));
+            assert_eq!(mask.dim(), (3, CHRONOS2_HORIZON));
+            assert!(cov.iter().all(|v| *v == 0.0) && mask.iter().all(|v| *v == 0.0));
+        }
+
+        #[test]
+        fn known_values_lead_their_own_row_and_the_last_is_carried_to_the_end() {
+            let known: [f32; 3] = [7.0, 8.0, 9.0];
+            let (cov, mask) =
+                Chronos2Forecast::known_future_tensors(3, &[&[], &known, &[]]).unwrap();
+            for (step, want) in known.iter().enumerate() {
+                assert_eq!(cov[[1, step]], *want);
+            }
+            // Past what is known the row holds its last known value, and the
+            // whole row is marked known: a row known for only the start of the
+            // window is one the graph was measured to ignore.
+            assert!(cov.row(1).iter().skip(3).all(|v| *v == 9.0));
+            assert!(mask.row(1).iter().all(|v| *v == 1.0));
+            // The target (row 0) and the covariate with nothing known (row 2)
+            // stay zero and masked out.
+            assert!(mask.row(0).iter().all(|v| *v == 0.0) && cov.row(0).iter().all(|v| *v == 0.0));
+            assert!(mask.row(2).iter().all(|v| *v == 0.0) && cov.row(2).iter().all(|v| *v == 0.0));
+        }
+
+        #[test]
+        fn a_wrong_count_a_long_row_and_a_nan_are_refused() {
+            let one: [f32; 1] = [1.0];
+            assert!(Chronos2Forecast::known_future_tensors(3, &[&one, &one]).is_err());
+            let long = vec![0.0f32; CHRONOS2_HORIZON + 1];
+            assert!(Chronos2Forecast::known_future_tensors(1, &[&long]).is_err());
+            let nan: [f32; 1] = [f32::NAN];
+            assert!(Chronos2Forecast::known_future_tensors(1, &[&nan]).is_err());
+        }
+
+        #[test]
         fn already_aligned_length_is_untouched() {
             let fitted: Vec<f32> = (0..32).map(|i| i as f32).collect();
             let (padded, pad_len) = Chronos2Forecast::pad_to_patch(&fitted);
@@ -993,25 +1193,35 @@ mod tests {
         let out = model.forecast(&history, &cfg).expect("forecast runs");
 
         assert_eq!(out.point.len(), 24, "horizon is honoured");
-        assert_eq!(out.quantiles.len(), 13, "the head emits 13 quantiles");
+        let rows = out.quantiles.len();
+        assert!(
+            rows == 13 || rows == 21,
+            "the small head emits 13 quantiles and the full one 21, got {rows}"
+        );
         for q in &out.quantiles {
             assert_eq!(q.len(), 24);
         }
-        assert_eq!(out.quantile_levels.len(), 13);
-        assert!(
-            (out.quantile_levels[6] - 0.5).abs() < 1e-6,
-            "median is index 6"
+        assert_eq!(out.quantile_levels.len(), rows);
+        let median = out
+            .quantile_levels
+            .iter()
+            .position(|l| (*l - 0.5).abs() < 1e-6)
+            .expect("the levels hold the median");
+        assert_eq!(
+            median,
+            rows / 2,
+            "the median is the middle row of either head"
         );
 
         // The point forecast must be the median series, not some other row.
-        assert_eq!(out.point, out.quantiles[6]);
+        assert_eq!(out.point, out.quantiles[median]);
 
         // Quantiles are non-decreasing at each timestep. This is the assertion
         // that fails loudly if the [B, Q, T] output were read as [B, T, Q]:
         // transposed, the "quantiles" become slices across time and stop being
         // ordered.
         for t in 0..24 {
-            for qi in 1..13 {
+            for qi in 1..rows {
                 assert!(
                     out.quantiles[qi][t] >= out.quantiles[qi - 1][t] - 1e-3,
                     "quantiles out of order at t={t}, q={qi}: {} < {}",
@@ -1028,6 +1238,97 @@ mod tests {
             ..Default::default()
         };
         assert!(model.forecast(&history, &too_far).is_err());
+    }
+
+    /// Chronos-2 uses what is known ahead of time, on the real graph.
+    ///
+    /// The target follows a switch whose turns cannot be guessed from its
+    /// past. Given the switch's future the forecast should land on the truth;
+    /// if the future values were dropped, misplaced on another row, or left
+    /// masked over the rest of the graph's window, it would forecast as though
+    /// told nothing. Run against both published graphs.
+    #[test]
+    #[ignore = "needs the Chronos-2 graph: PRAECISE_CHRONOS2_ONNX"]
+    fn chronos2_uses_what_is_known_ahead() {
+        let path = std::path::PathBuf::from(
+            std::env::var("PRAECISE_CHRONOS2_ONNX").expect("PRAECISE_CHRONOS2_ONNX"),
+        );
+        crate::session::install(
+            crate::session::OnnxSettings::resolve(&crate::session::OnnxConfig::default(), 8),
+            crate::session::Gpus::default(),
+        );
+        let model = onnx_backend::Chronos2Forecast::from_onnx(&path, 5760)
+            .expect("the artifact is a Chronos-2 graph");
+        assert!(model.takes_known_future());
+
+        // A switch that stays on or off for irregular runs of 16 to 63 steps
+        // (lengths from a fixed xorshift stream, so no period to learn), and a
+        // target that is 100 with it off and 140 with it on. The past ends with
+        // the switch off; it is known to be on for the next 16 steps and off
+        // for the 16 after. Nothing in the past says the switch is about to
+        // turn, so a forecast that is not told stays near 100 throughout and
+        // one that is told should rise to 140 and come back.
+        let (past, horizon) = (480usize, 32usize);
+        let mut state = 0x9E37_79B9u32;
+        let mut covariate: Vec<f32> = Vec::with_capacity(past);
+        let mut level = 1.0f32;
+        while covariate.len() < past - 40 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let run = 16 + (state % 48) as usize;
+            covariate.extend(std::iter::repeat_n(level, run));
+            level = 1.0 - level;
+        }
+        covariate.truncate(past - 40);
+        covariate.extend(std::iter::repeat_n(0.0, 40));
+        let history: Vec<f32> = covariate.iter().map(|c| 100.0 + 40.0 * c).collect();
+        let future: Vec<f32> = (0..horizon)
+            .map(|i| if i < 16 { 1.0 } else { 0.0 })
+            .collect();
+        let truth: Vec<f32> = future.iter().map(|c| 100.0 + 40.0 * c).collect();
+        let cfg = ForecastConfig {
+            horizon,
+            ..Default::default()
+        };
+        let mae = |got: &[f32]| -> f32 {
+            got.iter()
+                .zip(&truth)
+                .map(|(g, t)| (g - t).abs())
+                .sum::<f32>()
+                / horizon as f32
+        };
+
+        let blind = model
+            .forecast_with_covariates(&history, std::slice::from_ref(&covariate), &cfg)
+            .expect("past covariates alone");
+        let told = model
+            .forecast_with_known_future(
+                &history,
+                std::slice::from_ref(&covariate),
+                std::slice::from_ref(&future),
+                &cfg,
+            )
+            .expect("with the future known");
+        assert_eq!(told.point.len(), horizon);
+        let (blind_mae, told_mae) = (mae(&blind.point), mae(&told.point));
+        println!("mean absolute error: {blind_mae:.2} blind, {told_mae:.2} told");
+        println!("blind starts {:?}", &blind.point[..4]);
+        println!("told starts {:?}", &told.point[..4]);
+        assert!(
+            told_mae < blind_mae * 0.25 && told_mae < 5.0,
+            "knowing the switch ahead should all but remove the error: {told_mae} vs {blind_mae}"
+        );
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+        assert!(mean(&told.point[..16]) > 130.0, "on for the first 16 steps");
+        assert!(mean(&told.point[16..]) < 110.0, "off for the last 16");
+
+        // A count that does not match the covariates is refused.
+        assert!(
+            model
+                .forecast_with_known_future(&history, std::slice::from_ref(&covariate), &[], &cfg)
+                .is_err()
+        );
     }
 
     #[test]
