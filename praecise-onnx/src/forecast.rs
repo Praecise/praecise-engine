@@ -1195,15 +1195,23 @@ mod tests {
             .expect("the artifact is a Chronos-2 graph");
         assert!(model.takes_known_future());
 
-        // On or off each day, from a fixed scramble with no period to learn.
-        let on = |i: usize| -> f32 {
-            let x = (i as u64).wrapping_mul(2654435761).wrapping_add(12345) >> 7;
-            if x % 3 == 0 { 1.0 } else { 0.0 }
-        };
+        // On or off each day, from a fixed xorshift stream: nothing in its past
+        // says what comes next. (A first draft derived each day from its index
+        // by a multiply and a shift, which has a short period the model simply
+        // learned, so both forecasts were right and the test showed nothing.)
         let (past, horizon) = (400usize, 32usize);
-        let covariate: Vec<f32> = (0..past).map(on).collect();
+        let mut state = 0x9E37_79B9u32;
+        let days: Vec<f32> = (0..past + horizon)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                if state % 3 == 0 { 1.0 } else { 0.0 }
+            })
+            .collect();
+        let covariate: Vec<f32> = days[..past].to_vec();
         let history: Vec<f32> = covariate.iter().map(|c| 100.0 + 40.0 * c).collect();
-        let future: Vec<f32> = (past..past + horizon).map(on).collect();
+        let future: Vec<f32> = days[past..].to_vec();
         let truth: Vec<f32> = future.iter().map(|c| 100.0 + 40.0 * c).collect();
         let cfg = ForecastConfig {
             horizon,
