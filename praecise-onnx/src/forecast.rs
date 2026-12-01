@@ -257,7 +257,9 @@ mod onnx_backend {
     /// | `future_covariates` | f32 | `[batch, 672]` |
     /// | `future_covariates_mask` | f32 | `[batch, 672]` |
     ///
-    /// Output `quantile_preds` is `[batch, 13, 672]`.
+    /// Output `quantile_preds` is `[batch, 13, 672]` for the small graph and
+    /// `[batch, 21, 672]` for the full one (`OpenSTEF/chronos-2-onnx`); see
+    /// [`chronos2_head`].
     ///
     /// Two of those are easy to get wrong. `attention_mask` is **float**, not
     /// the int64 every other transformer export uses. And the covariate
@@ -282,17 +284,37 @@ mod onnx_backend {
     /// with a shape-mismatch error rather than anything forecast-shaped.
     const CHRONOS2_INPUT_PATCH: usize = 16;
 
-    /// Quantile levels the head emits, in order.
-    const CHRONOS2_QUANTILES: [f32; 13] = [
+    /// Quantile levels the small graph's head emits, in order (13 rows).
+    const CHRONOS2_QUANTILES_SMALL: [f32; 13] = [
         0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99,
     ];
 
-    /// Index of the median in [`CHRONOS2_QUANTILES`].
+    /// Quantile levels the full graph's head emits, in order (21 rows), read
+    /// off `OpenSTEF/chronos-2-onnx`'s metadata sidecar and its output shape.
+    const CHRONOS2_QUANTILES_FULL: [f32; 21] = [
+        0.01, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75,
+        0.8, 0.85, 0.9, 0.95, 0.99,
+    ];
+
+    /// The levels of a head with `rows` quantile rows, and which row is the
+    /// median. `None` for a head whose levels are not known here.
     ///
-    /// Named rather than computed as `len / 2`: that happens to be 6 here, and
-    /// would keep being 6 for a head whose levels were not centred on 0.5,
-    /// which is how a point forecast quietly becomes a different quantile.
-    const CHRONOS2_MEDIAN_IDX: usize = 6;
+    /// The two published graphs differ: the small one has 13 rows with the
+    /// median seventh, the full one 21 with the median eleventh. Reading the
+    /// full graph with the small one's table labels its rows with the wrong
+    /// levels and returns its 0.3 quantile as the point forecast, a plausible
+    /// series that is low everywhere. So the table is chosen by the number of
+    /// rows the graph actually answered with, the median is found by its
+    /// level and not by a fixed index, and an unknown head is refused.
+    pub(crate) fn chronos2_head(rows: usize) -> Option<(&'static [f32], usize)> {
+        let levels: &'static [f32] = match rows {
+            13 => &CHRONOS2_QUANTILES_SMALL,
+            21 => &CHRONOS2_QUANTILES_FULL,
+            _ => return None,
+        };
+        let median = levels.iter().position(|l| (*l - 0.5).abs() < 1e-6)?;
+        Some((levels, median))
+    }
 
     impl Chronos2Forecast {
         /// Load the graph and check it is the shape this adapter expects.
@@ -524,11 +546,11 @@ mod onnx_backend {
                 )));
             }
             let (q, t) = (*q as usize, *t as usize);
-            if q <= CHRONOS2_MEDIAN_IDX {
+            let Some((levels, median)) = chronos2_head(q) else {
                 return Err(Error::InferenceError(format!(
-                    "output has {q} quantiles, too few to contain the median at index {CHRONOS2_MEDIAN_IDX}"
+                    "output has {q} quantile rows; the heads known here have 13 or 21"
                 )));
-            }
+            };
             let h = t.min(config.horizon);
 
             // Row 0 of the batch (the target) spans `0 .. q * t`; quantile qi
@@ -537,12 +559,12 @@ mod onnx_backend {
             for qi in 0..q {
                 quantiles.push(raw[qi * t..qi * t + h].to_vec());
             }
-            let point = quantiles[CHRONOS2_MEDIAN_IDX].clone();
+            let point = quantiles[median].clone();
 
             Ok(ForecastResult {
                 point,
                 quantiles,
-                quantile_levels: CHRONOS2_QUANTILES[..q.min(CHRONOS2_QUANTILES.len())].to_vec(),
+                quantile_levels: levels.to_vec(),
                 generation_time_ms: start.elapsed().as_millis() as u64,
             })
         }
@@ -949,6 +971,20 @@ mod onnx_backend {
         // is pure data-shaping, exercised directly.
 
         #[test]
+        fn the_head_is_read_by_its_own_levels() {
+            let (small, m) = chronos2_head(13).unwrap();
+            assert_eq!((small.len(), m, small[m]), (13, 6, 0.5));
+            let (full, m) = chronos2_head(21).unwrap();
+            assert_eq!((full.len(), m, full[m]), (21, 10, 0.5));
+            // The full head's seventh row is its 0.3 quantile, not its median.
+            assert!((full[6] - 0.3).abs() < 1e-6);
+            assert!(chronos2_head(9).is_none());
+            for levels in [small, full] {
+                assert!(levels.windows(2).all(|w| w[0] < w[1]));
+            }
+        }
+
+        #[test]
         fn nothing_known_ahead_is_a_full_width_zero_mask() {
             let (cov, mask) = Chronos2Forecast::known_future_tensors(3, &[]).unwrap();
             assert_eq!(cov.dim(), (3, CHRONOS2_HORIZON));
@@ -1137,25 +1173,31 @@ mod tests {
         let out = model.forecast(&history, &cfg).expect("forecast runs");
 
         assert_eq!(out.point.len(), 24, "horizon is honoured");
-        assert_eq!(out.quantiles.len(), 13, "the head emits 13 quantiles");
+        let rows = out.quantiles.len();
+        assert!(
+            rows == 13 || rows == 21,
+            "the small head emits 13 quantiles and the full one 21, got {rows}"
+        );
         for q in &out.quantiles {
             assert_eq!(q.len(), 24);
         }
-        assert_eq!(out.quantile_levels.len(), 13);
-        assert!(
-            (out.quantile_levels[6] - 0.5).abs() < 1e-6,
-            "median is index 6"
-        );
+        assert_eq!(out.quantile_levels.len(), rows);
+        let median = out
+            .quantile_levels
+            .iter()
+            .position(|l| (*l - 0.5).abs() < 1e-6)
+            .expect("the levels hold the median");
+        assert_eq!(median, rows / 2, "the median is the middle row of either head");
 
         // The point forecast must be the median series, not some other row.
-        assert_eq!(out.point, out.quantiles[6]);
+        assert_eq!(out.point, out.quantiles[median]);
 
         // Quantiles are non-decreasing at each timestep. This is the assertion
         // that fails loudly if the [B, Q, T] output were read as [B, T, Q]:
         // transposed, the "quantiles" become slices across time and stop being
         // ordered.
         for t in 0..24 {
-            for qi in 1..13 {
+            for qi in 1..rows {
                 assert!(
                     out.quantiles[qi][t] >= out.quantiles[qi - 1][t] - 1e-3,
                     "quantiles out of order at t={t}, q={qi}: {} < {}",
