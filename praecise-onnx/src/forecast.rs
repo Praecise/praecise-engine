@@ -1195,23 +1195,28 @@ mod tests {
             .expect("the artifact is a Chronos-2 graph");
         assert!(model.takes_known_future());
 
-        // On or off each day, from a fixed xorshift stream: nothing in its past
-        // says what comes next. (A first draft derived each day from its index
-        // by a multiply and a shift, which has a short period the model simply
-        // learned, so both forecasts were right and the test showed nothing.)
-        let (past, horizon) = (400usize, 32usize);
+        // A switch that stays on or off for irregular runs of 16 to 63 steps
+        // (lengths from a fixed xorshift stream, so no period to learn), and a
+        // target that is 100 with it off and 140 with it on. The past ends with
+        // the switch off; it is known to be on for every step ahead. Nothing in
+        // the past says the switch is about to turn, so a forecast that is not
+        // told stays near 100 and one that is told should move to 140.
+        let (past, horizon) = (480usize, 32usize);
         let mut state = 0x9E37_79B9u32;
-        let days: Vec<f32> = (0..past + horizon)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                if state % 3 == 0 { 1.0 } else { 0.0 }
-            })
-            .collect();
-        let covariate: Vec<f32> = days[..past].to_vec();
+        let mut covariate: Vec<f32> = Vec::with_capacity(past);
+        let mut level = 1.0f32;
+        while covariate.len() < past - 40 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let run = 16 + (state % 48) as usize;
+            covariate.extend(std::iter::repeat_n(level, run));
+            level = 1.0 - level;
+        }
+        covariate.truncate(past - 40);
+        covariate.extend(std::iter::repeat_n(0.0, 40));
         let history: Vec<f32> = covariate.iter().map(|c| 100.0 + 40.0 * c).collect();
-        let future: Vec<f32> = days[past..].to_vec();
+        let future: Vec<f32> = vec![1.0; horizon];
         let truth: Vec<f32> = future.iter().map(|c| 100.0 + 40.0 * c).collect();
         let cfg = ForecastConfig {
             horizon,
@@ -1235,6 +1240,8 @@ mod tests {
         assert_eq!(told.point.len(), horizon);
         let (blind_mae, told_mae) = (mae(&blind.point), mae(&told.point));
         println!("mean absolute error: {blind_mae:.2} blind, {told_mae:.2} told");
+        println!("blind starts {:?}", &blind.point[..4]);
+        println!("told starts {:?}", &told.point[..4]);
         assert!(
             told_mae < blind_mae * 0.5,
             "knowing the covariate ahead should at least halve the error: {told_mae} vs {blind_mae}"
