@@ -1,0 +1,2 @@
+# <rule> <path-substring> <reason>
+install update-toml-version cargo check there deliberately refreshes Cargo.lock after the version bump it just made
