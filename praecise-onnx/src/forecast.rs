@@ -394,11 +394,23 @@ mod onnx_backend {
 
     impl Chronos2Forecast {
         /// The `future_covariates` tensor and its mask for a group of `batch`
-        /// rows. Row `i` holds `future[i]` from the first forecast step, with
-        /// the mask at 1 over exactly those positions; the rest of the row is
-        /// zero under a zero mask, which the graph reads as "not known". The
-        /// values are passed as given: the graph scales each row by its own
-        /// context, as it does the context itself.
+        /// rows. A row with nothing known ahead (the target, a covariate known
+        /// only up to now) is zero under a zero mask, which the graph reads as
+        /// "not known". A row with known values holds them from the first
+        /// forecast step and then **its last known value to the end of the
+        /// graph's window**, all under a mask of 1. The values are passed as
+        /// given: the graph scales each row by its own context.
+        ///
+        /// Why the tail is carried forward and not masked: the graph always
+        /// forecasts its whole 672-step window, and it was measured to all but
+        /// ignore a covariate known for only the start of it. On a switch known
+        /// to turn on for 16 steps and off for the next 16, with the remaining
+        /// 640 masked, both published graphs forecast as though told nothing
+        /// (mean absolute error 19 to 20 against a truth of 100 and 140); with
+        /// the tail carried forward the error is 0.3 to 0.4. A caller is
+        /// answered only for the steps it asked about, which its known values
+        /// cover or precede, so what the tail says matters only as far as it
+        /// lets the graph trust the row at all.
         ///
         /// Refused: a list that is neither empty nor one entry per row, more
         /// values than the graph's width, and a value that is not finite (the
@@ -436,6 +448,12 @@ mod onnx_backend {
                     }
                     cov[[row, step]] = *value;
                     mask[[row, step]] = 1.0;
+                }
+                if let Some(last) = known.last() {
+                    for step in known.len()..CHRONOS2_HORIZON {
+                        cov[[row, step]] = *last;
+                        mask[[row, step]] = 1.0;
+                    }
                 }
             }
             Ok((cov, mask))
@@ -993,20 +1011,22 @@ mod onnx_backend {
         }
 
         #[test]
-        fn known_values_sit_at_the_first_steps_of_their_own_row() {
+        fn known_values_lead_their_own_row_and_the_last_is_carried_to_the_end() {
             let known: [f32; 3] = [7.0, 8.0, 9.0];
             let (cov, mask) =
                 Chronos2Forecast::known_future_tensors(3, &[&[], &known, &[]]).unwrap();
-            // The target (row 0) and the covariate with nothing known (row 2)
-            // stay masked out; only row 1's first three steps are known.
-            assert_eq!(mask.sum(), 3.0);
             for (step, want) in known.iter().enumerate() {
                 assert_eq!(cov[[1, step]], *want);
-                assert_eq!(mask[[1, step]], 1.0);
             }
-            assert_eq!(mask[[1, 3]], 0.0);
-            assert!(mask.row(0).iter().all(|v| *v == 0.0));
-            assert!(mask.row(2).iter().all(|v| *v == 0.0));
+            // Past what is known the row holds its last known value, and the
+            // whole row is marked known: a row known for only the start of the
+            // window is one the graph was measured to ignore.
+            assert!(cov.row(1).iter().skip(3).all(|v| *v == 9.0));
+            assert!(mask.row(1).iter().all(|v| *v == 1.0));
+            // The target (row 0) and the covariate with nothing known (row 2)
+            // stay zero and masked out.
+            assert!(mask.row(0).iter().all(|v| *v == 0.0) && cov.row(0).iter().all(|v| *v == 0.0));
+            assert!(mask.row(2).iter().all(|v| *v == 0.0) && cov.row(2).iter().all(|v| *v == 0.0));
         }
 
         #[test]
@@ -1218,11 +1238,11 @@ mod tests {
 
     /// Chronos-2 uses what is known ahead of time, on the real graph.
     ///
-    /// The target follows a covariate that cannot be guessed from its past (a
-    /// fixed scramble of on and off days). Given the covariate's future the
-    /// forecast should land nearer the truth than the same forecast without
-    /// it, by a wide margin; if the future values were dropped, misplaced on
-    /// another row or masked out, the two would be alike.
+    /// The target follows a switch whose turns cannot be guessed from its
+    /// past. Given the switch's future the forecast should land on the truth;
+    /// if the future values were dropped, misplaced on another row, or left
+    /// masked over the rest of the graph's window, it would forecast as though
+    /// told nothing. Run against both published graphs.
     #[test]
     #[ignore = "needs the Chronos-2 graph: PRAECISE_CHRONOS2_ONNX"]
     fn chronos2_uses_what_is_known_ahead() {
@@ -1240,9 +1260,10 @@ mod tests {
         // A switch that stays on or off for irregular runs of 16 to 63 steps
         // (lengths from a fixed xorshift stream, so no period to learn), and a
         // target that is 100 with it off and 140 with it on. The past ends with
-        // the switch off; it is known to be on for every step ahead. Nothing in
-        // the past says the switch is about to turn, so a forecast that is not
-        // told stays near 100 and one that is told should move to 140.
+        // the switch off; it is known to be on for the next 16 steps and off
+        // for the 16 after. Nothing in the past says the switch is about to
+        // turn, so a forecast that is not told stays near 100 throughout and
+        // one that is told should rise to 140 and come back.
         let (past, horizon) = (480usize, 32usize);
         let mut state = 0x9E37_79B9u32;
         let mut covariate: Vec<f32> = Vec::with_capacity(past);
@@ -1258,7 +1279,7 @@ mod tests {
         covariate.truncate(past - 40);
         covariate.extend(std::iter::repeat_n(0.0, 40));
         let history: Vec<f32> = covariate.iter().map(|c| 100.0 + 40.0 * c).collect();
-        let future: Vec<f32> = vec![1.0; horizon];
+        let future: Vec<f32> = (0..horizon).map(|i| if i < 16 { 1.0 } else { 0.0 }).collect();
         let truth: Vec<f32> = future.iter().map(|c| 100.0 + 40.0 * c).collect();
         let cfg = ForecastConfig {
             horizon,
@@ -1285,9 +1306,12 @@ mod tests {
         println!("blind starts {:?}", &blind.point[..4]);
         println!("told starts {:?}", &told.point[..4]);
         assert!(
-            told_mae < blind_mae * 0.5,
-            "knowing the covariate ahead should at least halve the error: {told_mae} vs {blind_mae}"
+            told_mae < blind_mae * 0.25 && told_mae < 5.0,
+            "knowing the switch ahead should all but remove the error: {told_mae} vs {blind_mae}"
         );
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+        assert!(mean(&told.point[..16]) > 130.0, "on for the first 16 steps");
+        assert!(mean(&told.point[16..]) < 110.0, "off for the last 16");
 
         // A count that does not match the covariates is refused.
         assert!(
