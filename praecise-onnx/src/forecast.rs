@@ -104,6 +104,32 @@ pub trait ForecastModel: Send + Sync {
             "this forecaster does not read covariates".to_string(),
         ))
     }
+
+    /// Whether the model reads values of a covariate that are known ahead of
+    /// time (a holiday, a planned event, a price already set) for the steps
+    /// being forecast.
+    fn takes_known_future(&self) -> bool {
+        false
+    }
+
+    /// Forecast `history` with covariates whose values over the forecast steps
+    /// are already known. `covariates[i]` is the covariate's past (oldest
+    /// first, aligned with `history` at the newest sample) and
+    /// `known_future[i]` its values for the steps after it, first step first:
+    /// as many as are known, or empty when none are. The two lists are the
+    /// same length. Refused by a model that does not read them; see
+    /// [`takes_known_future`](Self::takes_known_future).
+    fn forecast_with_known_future(
+        &self,
+        _history: &[f32],
+        _covariates: &[Vec<f32>],
+        _known_future: &[Vec<f32>],
+        _config: &ForecastConfig,
+    ) -> Result<ForecastResult> {
+        Err(Error::InvalidModel(
+            "this forecaster does not read covariates known ahead of time".to_string(),
+        ))
+    }
 }
 
 mod onnx_backend {
@@ -345,10 +371,67 @@ mod onnx_backend {
     }
 
     impl Chronos2Forecast {
+        /// The `future_covariates` tensor and its mask for a group of `batch`
+        /// rows. Row `i` holds `future[i]` from the first forecast step, with
+        /// the mask at 1 over exactly those positions; the rest of the row is
+        /// zero under a zero mask, which the graph reads as "not known". The
+        /// values are passed as given: the graph scales each row by its own
+        /// context, as it does the context itself.
+        ///
+        /// Refused: a list that is neither empty nor one entry per row, more
+        /// values than the graph's width, and a value that is not finite (the
+        /// reference model reads NaN as "not known"; here that is said by
+        /// leaving the value out, so a NaN is a mistake and not a message).
+        pub(crate) fn known_future_tensors(
+            batch: usize,
+            future: &[&[f32]],
+        ) -> Result<(Array2<f32>, Array2<f32>)> {
+            let mut cov = Array2::<f32>::zeros((batch, CHRONOS2_HORIZON));
+            let mut mask = Array2::<f32>::zeros((batch, CHRONOS2_HORIZON));
+            if future.is_empty() {
+                return Ok((cov, mask));
+            }
+            if future.len() != batch {
+                return Err(Error::InvalidModel(format!(
+                    "known-future values are given for {} rows, the group has {}",
+                    future.len(),
+                    batch
+                )));
+            }
+            for (row, known) in future.iter().enumerate() {
+                if known.len() > CHRONOS2_HORIZON {
+                    return Err(Error::InvalidModel(format!(
+                        "{} known-future values exceed model max {}",
+                        known.len(),
+                        CHRONOS2_HORIZON
+                    )));
+                }
+                for (step, value) in known.iter().enumerate() {
+                    if !value.is_finite() {
+                        return Err(Error::InvalidModel(
+                            "a known-future value is not a finite number".to_string(),
+                        ));
+                    }
+                    cov[[row, step]] = *value;
+                    mask[[row, step]] = 1.0;
+                }
+            }
+            Ok((cov, mask))
+        }
+
         /// Forecast the first of `rows` with the rest as its covariates: every
         /// row goes into one group, so the model attends across them. Rows are
         /// aligned at their newest sample and cut to the shortest.
-        fn run_group(&self, rows: &[&[f32]], config: &ForecastConfig) -> Result<ForecastResult> {
+        ///
+        /// `future[i]` is what is already known of row `i` over the forecast
+        /// steps (empty for the target, and for a covariate known only up to
+        /// now). `future` is empty, or as long as `rows`.
+        fn run_group(
+            &self,
+            rows: &[&[f32]],
+            future: &[&[f32]],
+            config: &ForecastConfig,
+        ) -> Result<ForecastResult> {
             if rows.is_empty() || rows.iter().any(|r| r.is_empty()) {
                 return Err(Error::InvalidModel("history is empty".to_string()));
             }
@@ -389,11 +472,11 @@ mod onnx_backend {
             let groups = Array2::<i64>::zeros((1, batch))
                 .into_shape_with_order(vec![batch])
                 .map_err(|e| Error::InferenceError(format!("group_ids shape: {}", e)))?;
-            // Full-width and all-zero: the graph reshapes these to [B, 42, 16],
-            // so they cannot be empty, and a zero mask says no future values
-            // are known for any row.
-            let cov = Array2::<f32>::zeros((batch, CHRONOS2_HORIZON));
-            let cov_mask = Array2::<f32>::zeros((batch, CHRONOS2_HORIZON));
+            // Full-width always: the graph reshapes these to [B, 42, 16], so they
+            // cannot be empty. The mask is 1 where a row's future value is
+            // known and 0 everywhere else, which is every position when nothing
+            // is known ahead.
+            let (cov, cov_mask) = Self::known_future_tensors(batch, future)?;
 
             let t_context = Tensor::from_array(context)
                 .map_err(|e| Error::InferenceError(format!("ORT tensor context: {}", e)))?;
@@ -467,11 +550,37 @@ mod onnx_backend {
 
     impl ForecastModel for Chronos2Forecast {
         fn forecast(&self, history: &[f32], config: &ForecastConfig) -> Result<ForecastResult> {
-            self.run_group(&[history], config)
+            self.run_group(&[history], &[], config)
         }
 
         fn takes_covariates(&self) -> bool {
             true
+        }
+
+        fn takes_known_future(&self) -> bool {
+            true
+        }
+
+        fn forecast_with_known_future(
+            &self,
+            history: &[f32],
+            covariates: &[Vec<f32>],
+            known_future: &[Vec<f32>],
+            config: &ForecastConfig,
+        ) -> Result<ForecastResult> {
+            if known_future.len() != covariates.len() {
+                return Err(Error::InvalidModel(format!(
+                    "known-future values are given for {} covariates, there are {}",
+                    known_future.len(),
+                    covariates.len()
+                )));
+            }
+            let mut rows: Vec<&[f32]> = vec![history];
+            rows.extend(covariates.iter().map(Vec::as_slice));
+            // The target's own future is what is being forecast: nothing known.
+            let mut future: Vec<&[f32]> = vec![&[]];
+            future.extend(known_future.iter().map(Vec::as_slice));
+            self.run_group(&rows, &future, config)
         }
 
         fn forecast_with_covariates(
@@ -482,7 +591,7 @@ mod onnx_backend {
         ) -> Result<ForecastResult> {
             let mut rows: Vec<&[f32]> = vec![history];
             rows.extend(covariates.iter().map(Vec::as_slice));
-            self.run_group(&rows, config)
+            self.run_group(&rows, &[], config)
         }
 
         fn context_length(&self) -> usize {
@@ -840,6 +949,41 @@ mod onnx_backend {
         // is pure data-shaping, exercised directly.
 
         #[test]
+        fn nothing_known_ahead_is_a_full_width_zero_mask() {
+            let (cov, mask) = Chronos2Forecast::known_future_tensors(3, &[]).unwrap();
+            assert_eq!(cov.dim(), (3, CHRONOS2_HORIZON));
+            assert_eq!(mask.dim(), (3, CHRONOS2_HORIZON));
+            assert!(cov.iter().all(|v| *v == 0.0) && mask.iter().all(|v| *v == 0.0));
+        }
+
+        #[test]
+        fn known_values_sit_at_the_first_steps_of_their_own_row() {
+            let known: [f32; 3] = [7.0, 8.0, 9.0];
+            let (cov, mask) =
+                Chronos2Forecast::known_future_tensors(3, &[&[], &known, &[]]).unwrap();
+            // The target (row 0) and the covariate with nothing known (row 2)
+            // stay masked out; only row 1's first three steps are known.
+            assert_eq!(mask.sum(), 3.0);
+            for (step, want) in known.iter().enumerate() {
+                assert_eq!(cov[[1, step]], *want);
+                assert_eq!(mask[[1, step]], 1.0);
+            }
+            assert_eq!(mask[[1, 3]], 0.0);
+            assert!(mask.row(0).iter().all(|v| *v == 0.0));
+            assert!(mask.row(2).iter().all(|v| *v == 0.0));
+        }
+
+        #[test]
+        fn a_wrong_count_a_long_row_and_a_nan_are_refused() {
+            let one: [f32; 1] = [1.0];
+            assert!(Chronos2Forecast::known_future_tensors(3, &[&one, &one]).is_err());
+            let long = vec![0.0f32; CHRONOS2_HORIZON + 1];
+            assert!(Chronos2Forecast::known_future_tensors(1, &[&long]).is_err());
+            let nan: [f32; 1] = [f32::NAN];
+            assert!(Chronos2Forecast::known_future_tensors(1, &[&nan]).is_err());
+        }
+
+        #[test]
         fn already_aligned_length_is_untouched() {
             let fitted: Vec<f32> = (0..32).map(|i| i as f32).collect();
             let (padded, pad_len) = Chronos2Forecast::pad_to_patch(&fitted);
@@ -1028,6 +1172,72 @@ mod tests {
             ..Default::default()
         };
         assert!(model.forecast(&history, &too_far).is_err());
+    }
+
+    /// Chronos-2 uses what is known ahead of time, on the real graph.
+    ///
+    /// The target follows a covariate that cannot be guessed from its past (a
+    /// fixed scramble of on and off days). Given the covariate's future the
+    /// forecast should land nearer the truth than the same forecast without
+    /// it, by a wide margin; if the future values were dropped, misplaced on
+    /// another row or masked out, the two would be alike.
+    #[test]
+    #[ignore = "needs the Chronos-2 graph: PRAECISE_CHRONOS2_ONNX"]
+    fn chronos2_uses_what_is_known_ahead() {
+        let path = std::path::PathBuf::from(
+            std::env::var("PRAECISE_CHRONOS2_ONNX").expect("PRAECISE_CHRONOS2_ONNX"),
+        );
+        crate::session::install(
+            crate::session::OnnxSettings::resolve(&crate::session::OnnxConfig::default(), 8),
+            crate::session::Gpus::default(),
+        );
+        let model = onnx_backend::Chronos2Forecast::from_onnx(&path, 5760)
+            .expect("the artifact is a Chronos-2 graph");
+        assert!(model.takes_known_future());
+
+        // On or off each day, from a fixed scramble with no period to learn.
+        let on = |i: usize| -> f32 {
+            let x = (i as u64).wrapping_mul(2654435761).wrapping_add(12345) >> 7;
+            if x % 3 == 0 { 1.0 } else { 0.0 }
+        };
+        let (past, horizon) = (400usize, 32usize);
+        let covariate: Vec<f32> = (0..past).map(on).collect();
+        let history: Vec<f32> = covariate.iter().map(|c| 100.0 + 40.0 * c).collect();
+        let future: Vec<f32> = (past..past + horizon).map(on).collect();
+        let truth: Vec<f32> = future.iter().map(|c| 100.0 + 40.0 * c).collect();
+        let cfg = ForecastConfig {
+            horizon,
+            ..Default::default()
+        };
+        let mae = |got: &[f32]| -> f32 {
+            got.iter().zip(&truth).map(|(g, t)| (g - t).abs()).sum::<f32>() / horizon as f32
+        };
+
+        let blind = model
+            .forecast_with_covariates(&history, std::slice::from_ref(&covariate), &cfg)
+            .expect("past covariates alone");
+        let told = model
+            .forecast_with_known_future(
+                &history,
+                std::slice::from_ref(&covariate),
+                std::slice::from_ref(&future),
+                &cfg,
+            )
+            .expect("with the future known");
+        assert_eq!(told.point.len(), horizon);
+        let (blind_mae, told_mae) = (mae(&blind.point), mae(&told.point));
+        println!("mean absolute error: {blind_mae:.2} blind, {told_mae:.2} told");
+        assert!(
+            told_mae < blind_mae * 0.5,
+            "knowing the covariate ahead should at least halve the error: {told_mae} vs {blind_mae}"
+        );
+
+        // A count that does not match the covariates is refused.
+        assert!(
+            model
+                .forecast_with_known_future(&history, std::slice::from_ref(&covariate), &[], &cfg)
+                .is_err()
+        );
     }
 
     #[test]
