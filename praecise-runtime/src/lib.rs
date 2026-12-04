@@ -36,6 +36,7 @@ pub mod bench_alloc;
 pub mod concurrency_sweep;
 pub mod config;
 pub mod denoise;
+pub mod ds4;
 /// Published speculative drafters, their licences, and the known ways a
 /// deployment silently underperforms. Backend-agnostic catalogue data.
 pub mod drafters;

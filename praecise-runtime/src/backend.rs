@@ -61,6 +61,9 @@ use crate::spec_policy::{self, LoadState, ModelProfile, SpecPlan, SpecPolicy};
 pub enum Backend {
     /// llama.cpp, linked and driven through FFI.
     LlamaCpp,
+    /// ds4 (antirez/ds4), linked: serves Amazon Ergo from one machine by
+    /// streaming experts from the SSD. See [`crate::ds4`].
+    Ds4,
     /// vLLM, hosted through its offline engine API.
     Vllm,
     /// SGLang, hosted through its offline engine API.
@@ -116,6 +119,7 @@ impl Backend {
     pub fn all() -> &'static [Backend] {
         &[
             Backend::LlamaCpp,
+            Backend::Ds4,
             Backend::Vllm,
             Backend::SgLang,
             Backend::TensorRtLlm,
@@ -130,6 +134,7 @@ impl Backend {
     pub const fn as_str(self) -> &'static str {
         match self {
             Backend::LlamaCpp => "llama.cpp",
+            Backend::Ds4 => "ds4",
             Backend::Vllm => "vllm",
             Backend::SgLang => "sglang",
             Backend::TensorRtLlm => "tensorrt-llm",
@@ -147,6 +152,7 @@ impl Backend {
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().replace(['-', '_'], ".").as_str() {
             "llama.cpp" | "llamacpp" | "llama" => Ok(Backend::LlamaCpp),
+            "ds4" | "dwarfstar" | "dwarfstar4" => Ok(Backend::Ds4),
             "vllm" => Ok(Backend::Vllm),
             "sglang" | "sgl" => Ok(Backend::SgLang),
             "tensorrt.llm" | "tensorrtllm" | "trtllm" | "tensorrt" => Ok(Backend::TensorRtLlm),
@@ -170,6 +176,17 @@ impl Backend {
                 logit_access: true,
                 structured_output: true,
                 implemented: cfg!(feature = "bundled-llama"),
+            },
+            // ds4 is linked and single-session. It owns its decode loop (it
+            // has its own multi-token prediction), so speculation is not
+            // ours to plan; the session exposes logits. Output is not
+            // grammar-constrained.
+            Backend::Ds4 => Capabilities {
+                integration: Integration::Linked,
+                engine_speculation: false,
+                logit_access: true,
+                structured_output: false,
+                implemented: cfg!(feature = "ds4"),
             },
             // A hosted runtime receives a prompt and sampling parameters and
             // streams text back. Nothing reaches inside its decode loop, so
@@ -215,7 +232,8 @@ impl Backend {
                 matches!(route::torch_device(accelerator), Some("cuda" | "xpu" | "hpu" | "npu" | "musa"))
             }
             Backend::Transformers => route::torch_device(accelerator).is_some(),
-            Backend::TensorRtLlm => accelerator == Accelerator { vendor: Vendor::Nvidia, kind: Kind::Gpu },
+            // ds4 has a CUDA backend and a CPU one; the CPU is always there
+            Backend::TensorRtLlm | Backend::Ds4 => accelerator == Accelerator { vendor: Vendor::Nvidia, kind: Kind::Gpu },
             Backend::OpenVino => accelerator.vendor == Vendor::Intel && accelerator.kind != Kind::Accelerator,
             // it runs on none of this machine's silicon
             Backend::Remote => false,
@@ -265,6 +283,9 @@ impl Backend {
             return Ok(());
         }
         let reason = match self.supports().integration {
+            Integration::Linked if self == Backend::Ds4 => {
+                "the `ds4` feature is not enabled; build with it (`ds4-cuda` for the CUDA backend)"
+            }
             Integration::Linked => {
                 "the `bundled-llama` feature is not enabled; build with it, or pass in a \
                  backend the host application already links"

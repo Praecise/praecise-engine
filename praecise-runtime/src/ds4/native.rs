@@ -1,0 +1,359 @@
+//! The linked ds4 library as a [`Ds4Core`].
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ds4_sys as sys;
+
+use super::engine::{Ds4Core, Ds4Engine, Prefill};
+use super::plan::{DEFAULT_CONTEXT, MemoryPlan};
+use super::probe::{Layout, probe_file};
+use super::{Ds4Error, Result};
+
+/// How to open a ds4 model.
+#[derive(Debug, Clone)]
+pub struct OpenOptions {
+    /// Context size of the session.
+    pub context_size: u32,
+    /// The memory split; see [`super::plan_memory`].
+    pub memory: MemoryPlan,
+    /// Run on the CUDA backend (needs the `ds4-cuda` feature); otherwise the
+    /// CPU.
+    pub cuda: bool,
+    /// CPU threads; `0` lets ds4 choose.
+    pub threads: u32,
+}
+
+impl OpenOptions {
+    /// CUDA when the build has it, `memory` as planned, the default context.
+    #[must_use]
+    pub fn new(memory: MemoryPlan) -> Self {
+        Self {
+            context_size: DEFAULT_CONTEXT,
+            memory,
+            cuda: cfg!(feature = "ds4-cuda"),
+            threads: 0,
+        }
+    }
+}
+
+/// A ds4 model and its one session.
+#[derive(Debug)]
+pub struct NativeCore {
+    engine: *mut sys::ds4_engine,
+    session: *mut sys::ds4_session,
+}
+
+// SAFETY: the pointers are owned by this value and used only through `&mut
+// self` or `&self` methods that ds4 documents as single-threaded per engine;
+// `Ds4Engine` serialises every call behind a mutex.
+unsafe impl Send for NativeCore {}
+
+/// Set when ds4 gave up on an open by calling `exit()` (which the shim turns
+/// into an error return). ds4 keeps a process-wide instance lock it does not
+/// release on that path, so no further open in this process can succeed.
+static FAILED_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Open the ds4 model at `path` as an engine.
+///
+/// The header is probed first: a file that is not an Ergo file in the ds4
+/// layout is refused here, before ds4 sees it. ds4 reads the file with SSD
+/// streaming on: the routed experts stay on disk and the cache of
+/// `options.memory` holds the hot ones.
+///
+/// ds4 holds a lock (`DS4_LOCK_FILE`, default `/tmp/ds4.lock`) for the life
+/// of the process, so it refuses to open beside another ds4 process, and
+/// beside a second engine of this process.
+///
+/// # Errors
+/// When the file is unreadable or not a ds4-layout file, when ds4 refuses it
+/// or the options (it reports the reason on its stderr), or when the session
+/// cannot be created. An open ds4 abandoned with `exit()` fails every later
+/// open of the process; restart the host.
+pub fn open(path: &Path, options: &OpenOptions) -> Result<Ds4Engine<NativeCore>> {
+    if FAILED_OPEN.load(Ordering::Relaxed) {
+        return Err(Ds4Error::Engine(
+            "an earlier ds4 open failed in this process; restart the host".into(),
+        ));
+    }
+    let probe = probe_file(path)?;
+    if probe.layout() != Layout::Ds4 {
+        return Err(Ds4Error::Engine(format!(
+            "{} is not an Ergo file in the ds4 layout",
+            path.display()
+        )));
+    }
+    // SAFETY: a plain call returning a constant.
+    let abi = unsafe { sys::pd4_abi_version() };
+    if abi != sys::SHIM_ABI_VERSION {
+        return Err(Ds4Error::Engine(format!(
+            "shim ABI {abi}, expected {}",
+            sys::SHIM_ABI_VERSION
+        )));
+    }
+    if options.cuda && !cfg!(feature = "ds4-cuda") {
+        return Err(Ds4Error::Engine(
+            "the CUDA backend needs the `ds4-cuda` feature".into(),
+        ));
+    }
+    let c_path = CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| Ds4Error::Engine("the model path holds a NUL".into()))?;
+    let ctx = c_int::try_from(options.context_size)
+        .map_err(|_| Ds4Error::Engine("context size".into()))?;
+    let params = sys::pd4_open_params {
+        cuda: c_int::from(options.cuda),
+        context_size: ctx,
+        n_threads: c_int::try_from(options.threads).unwrap_or(0),
+        ssd_streaming: 1,
+        cache_experts: 0,
+        cache_bytes: options.memory.cache_bytes,
+        gpu_vram_bytes: options.memory.gpu_vram_bytes,
+    };
+    let mut engine = std::ptr::null_mut();
+    // SAFETY: `c_path` and `params` outlive the call; `engine` is an out slot.
+    let rc = unsafe { sys::pd4_open(c_path.as_ptr(), &raw const params, &raw mut engine) };
+    if rc != 0 || engine.is_null() {
+        if rc == -2 {
+            FAILED_OPEN.store(true, Ordering::Relaxed);
+        }
+        return Err(Ds4Error::Engine(format!(
+            "could not open {} (code {rc})",
+            path.display()
+        )));
+    }
+    let mut session = std::ptr::null_mut();
+    // SAFETY: `engine` is open; `session` is an out slot.
+    let rc = unsafe { sys::pd4_session_create(&raw mut session, engine, ctx) };
+    if rc != 0 || session.is_null() {
+        // SAFETY: `engine` was opened above and is not used again.
+        unsafe { sys::ds4_engine_close(engine) };
+        if rc == -2 {
+            FAILED_OPEN.store(true, Ordering::Relaxed);
+        }
+        return Err(Ds4Error::Engine(format!(
+            "could not create a session of {ctx} tokens (code {rc})"
+        )));
+    }
+    Ok(Ds4Engine::new(NativeCore { engine, session }))
+}
+
+impl Drop for NativeCore {
+    fn drop(&mut self) {
+        // SAFETY: both were created by `open` and are freed once, session
+        // first.
+        unsafe {
+            sys::ds4_session_free(self.session);
+            sys::ds4_engine_close(self.engine);
+        }
+    }
+}
+
+unsafe extern "C" fn cancelled(ud: *mut c_void) -> bool {
+    // SAFETY: `ud` is the `&AtomicBool` `prefill` registered, live until it
+    // unregisters it.
+    unsafe { &*ud.cast::<AtomicBool>() }.load(Ordering::Relaxed)
+}
+
+fn message(buf: &[c_char]) -> String {
+    // SAFETY: ds4 NUL-terminates what it writes; the buffer starts zeroed.
+    unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+impl Ds4Core for NativeCore {
+    fn encode_chat(&mut self, system: Option<&str>, prompt: &str) -> Result<Vec<i32>> {
+        let system = system
+            .map(CString::new)
+            .transpose()
+            .map_err(|_| Ds4Error::Engine("the system prompt holds a NUL".into()))?;
+        let prompt =
+            CString::new(prompt).map_err(|_| Ds4Error::Engine("the prompt holds a NUL".into()))?;
+        let mut tokens = sys::ds4_tokens::empty();
+        // SAFETY: strings outlive the call; `tokens` is freed below.
+        unsafe {
+            sys::ds4_encode_chat_prompt(
+                self.engine,
+                system.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                prompt.as_ptr(),
+                sys::DS4_THINK_NONE,
+                &raw mut tokens,
+            );
+        }
+        let out = if tokens.v.is_null() || tokens.len < 0 {
+            Vec::new()
+        } else {
+            // SAFETY: ds4 filled `len` ints at `v`.
+            unsafe {
+                std::slice::from_raw_parts(tokens.v, usize::try_from(tokens.len).unwrap_or(0))
+            }
+            .to_vec()
+        };
+        // SAFETY: `tokens` came from ds4.
+        unsafe { sys::ds4_tokens_free(&raw mut tokens) };
+        if out.is_empty() {
+            return Err(Ds4Error::Engine("the prompt rendered to no tokens".into()));
+        }
+        Ok(out)
+    }
+
+    fn prefill(&mut self, tokens: &[i32], cancel: &AtomicBool) -> Result<Prefill> {
+        let mut v = tokens.to_vec();
+        let list = sys::ds4_tokens {
+            v: v.as_mut_ptr(),
+            len: c_int::try_from(v.len()).map_err(|_| Ds4Error::Engine("prompt length".into()))?,
+            cap: c_int::try_from(v.len()).map_err(|_| Ds4Error::Engine("prompt length".into()))?,
+        };
+        let mut err = [0 as c_char; 512];
+        // SAFETY: `cancel` outlives the sync and is unregistered right after;
+        // `list` points at `v`, which is alive and not freed by ds4 (sync only
+        // reads it).
+        let rc = unsafe {
+            sys::ds4_session_set_cancel(
+                self.session,
+                Some(cancelled),
+                std::ptr::from_ref(cancel).cast_mut().cast(),
+            );
+            let rc =
+                sys::ds4_session_sync(self.session, &raw const list, err.as_mut_ptr(), err.len());
+            sys::ds4_session_set_cancel(self.session, None, std::ptr::null_mut());
+            rc
+        };
+        match rc {
+            0 => Ok(Prefill::Done),
+            sys::DS4_SESSION_SYNC_INTERRUPTED => Ok(Prefill::Cancelled),
+            _ => Err(Ds4Error::Engine(format!(
+                "prefill failed: {}",
+                message(&err)
+            ))),
+        }
+    }
+
+    fn sample(&mut self, temperature: f32, top_p: f32, min_p: f32, rng: &mut u64) -> i32 {
+        // SAFETY: the session is live; `rng` is a valid slot.
+        unsafe { sys::ds4_session_sample(self.session, temperature, 0, top_p, min_p, rng) }
+    }
+
+    fn eval(&mut self, token: i32) -> Result<()> {
+        let mut err = [0 as c_char; 512];
+        // SAFETY: the session is live; `err` is a writable buffer.
+        let rc = unsafe { sys::ds4_session_eval(self.session, token, err.as_mut_ptr(), err.len()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Ds4Error::Engine(format!(
+                "decode failed: {}",
+                message(&err)
+            )))
+        }
+    }
+
+    fn is_stop(&self, token: i32) -> bool {
+        // SAFETY: the engine is live.
+        unsafe { sys::ds4_token_is_stop_for_think_mode(self.engine, token, sys::DS4_THINK_NONE) }
+    }
+
+    fn token_bytes(&self, token: i32) -> Vec<u8> {
+        let mut len = 0usize;
+        // SAFETY: the engine is live; the buffer is malloc()ed by ds4 and
+        // freed here once.
+        unsafe {
+            let p = sys::ds4_token_text(self.engine, token, &raw mut len);
+            if p.is_null() {
+                return Vec::new();
+            }
+            let bytes = std::slice::from_raw_parts(p.cast::<u8>(), len).to_vec();
+            libc::free(p.cast());
+            bytes
+        }
+    }
+
+    fn position(&self) -> usize {
+        // SAFETY: the session is live.
+        usize::try_from(unsafe { sys::ds4_session_pos(self.session) }).unwrap_or(0)
+    }
+
+    fn capacity(&self) -> usize {
+        // SAFETY: the session is live.
+        usize::try_from(unsafe { sys::ds4_session_ctx(self.session) }).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ds4::plan::{GIB, plan_memory};
+
+    fn options() -> OpenOptions {
+        OpenOptions {
+            cuda: false,
+            ..OpenOptions::new(plan_memory(80 * GIB, None).unwrap())
+        }
+    }
+
+    fn gguf(arch: &str, ds4_layout: bool) -> Vec<u8> {
+        fn string(out: &mut Vec<u8>, s: &str) {
+            out.extend((s.len() as u64).to_le_bytes());
+            out.extend(s.as_bytes());
+        }
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(u64::from(1 + u8::from(ds4_layout)).to_le_bytes());
+        string(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        string(&mut b, arch);
+        if ds4_layout {
+            string(&mut b, "ergo.attention.global_period");
+            b.extend(4u32.to_le_bytes());
+            b.extend(4u32.to_le_bytes());
+        }
+        b
+    }
+
+    fn tmp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("praecise-ds4-native-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("m.gguf");
+        std::fs::write(&f, bytes).unwrap();
+        f
+    }
+
+    #[test]
+    fn the_shim_abi_matches() {
+        // SAFETY: a plain call returning a constant.
+        assert_eq!(unsafe { sys::pd4_abi_version() }, sys::SHIM_ABI_VERSION);
+    }
+
+    #[test]
+    fn a_missing_file_is_refused_before_ds4_sees_it() {
+        let err = open(Path::new("/nonexistent/ergo.gguf"), &options()).unwrap_err();
+        assert!(matches!(err, Ds4Error::Io(_)), "{err}");
+    }
+
+    #[test]
+    fn a_file_that_is_not_the_ds4_layout_is_refused_before_ds4_sees_it() {
+        for (name, bytes) in [
+            ("llama", gguf("llama", false)),
+            ("upstream", gguf("ergo", false)),
+            ("junk", b"nope".to_vec()),
+        ] {
+            let f = tmp(name, &bytes);
+            assert!(open(&f, &options()).is_err(), "{name}");
+        }
+    }
+
+    /// The one test that reaches ds4: a ds4-layout header with no model
+    /// behind it. ds4 gives up with exit(); the process lives, the open is an
+    /// error, and later opens say why they cannot work.
+    #[test]
+    fn ds4_giving_up_is_an_error_not_the_end_of_the_process() {
+        let f = tmp("rejected", &gguf("ergo", true));
+        let first = open(&f, &options()).unwrap_err();
+        assert!(matches!(first, Ds4Error::Engine(_)), "{first}");
+        let second = open(&f, &options()).unwrap_err().to_string();
+        assert!(second.contains("earlier ds4 open failed"), "{second}");
+    }
+}

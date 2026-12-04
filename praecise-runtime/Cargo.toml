@@ -12,6 +12,8 @@ description = "Praecise Engine — inference-acceleration runtime: speculative d
 # backend handle, so the backend — and its GPU context — loads once rather than
 # being duplicated.
 llama-cpp-2 = { path = "../llama-cpp-2", optional = true }
+# The ds4 engine (Amazon Ergo with SSD expert streaming), vendored and linked.
+ds4-sys = { path = "../ds4-sys", optional = true }
 # Image heads and decoders for image generation on a language backbone.
 praecise-diffusion = { path = "../praecise-diffusion", optional = true }
 praecise-hardware = { path = "../praecise-hardware" }
@@ -41,6 +43,9 @@ remote = []
 # Bundle and build the llama.cpp backend for standalone use. Omit when the host
 # application already provides llama-cpp-2.
 bundled-llama = ["dep:llama-cpp-2"]
+# Link ds4 (CPU build). `ds4-cuda` adds its CUDA backend and needs nvcc.
+ds4 = ["dep:ds4-sys"]
+ds4-cuda = ["ds4", "ds4-sys/cuda"]
 # Backend accelerators — only meaningful with a bundled backend, so each implies
 # `bundled-llama`.
 # `bundled-llama`. One per ggml backend, under the name
