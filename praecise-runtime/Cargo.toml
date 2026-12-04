@@ -88,3 +88,7 @@ virtgpu = ["bundled-llama", "llama-cpp-2/virtgpu"]
 mtmd = ["bundled-llama", "llama-cpp-2/mtmd"]
 # Image generation on a language backbone, with its image side from praecise-diffusion.
 image-gen = ["bundled-llama", "dep:praecise-diffusion"]
+
+[[example]]
+name = "ds4_ask"
+required-features = ["ds4"]
