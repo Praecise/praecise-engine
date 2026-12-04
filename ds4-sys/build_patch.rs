@@ -14,7 +14,7 @@ use std::process::Command;
 /// Top-level files of ds4 with these extensions are copied.
 const EXTENSIONS: &[&str] = &["c", "h", "inc", "cu", "cuh"];
 /// Directories copied whole.
-const TREES: &[&str] = &["cuda", "third_party"];
+const TREES: &[&str] = &["cuda", "third_party", "metal", "rocm"];
 /// Other top-level files copied (patches may touch them).
 const FILES: &[&str] = &["Makefile"];
 /// Directories created empty, so a patch can add files to them.

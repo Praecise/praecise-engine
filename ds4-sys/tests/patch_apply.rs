@@ -32,6 +32,9 @@ fn the_patches_apply_to_the_pinned_submodule() {
         "the stage API is not in the patched header"
     );
     assert!(dst.join("tests/ds4_stage_check.c").exists());
+    // sources the CUDA build includes by relative path
+    assert!(dst.join("metal/ergo.metal").exists());
+    assert!(dst.join("cuda/mmq/ds4_mmq.h").exists());
     // The submodule checkout is never modified.
     let original = fs::read_to_string(manifest().join("ds4/ds4.h")).unwrap();
     assert!(
