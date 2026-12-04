@@ -43,7 +43,7 @@ impl MemoryPlan {
     /// resident set and the cache (the headroom is left to the host).
     #[must_use]
     pub const fn claim_bytes(&self) -> u64 {
-        self.gpu_vram_bytes + self.cache_bytes
+        self.gpu_vram_bytes
     }
 }
 
@@ -75,7 +75,9 @@ pub fn plan_memory(budget_bytes: u64, resident_bytes: Option<u64>) -> Result<Mem
     // whole MiB: ds4 takes the cache as a size and rounds it itself
     let cache = spare & !((1 << 20) - 1);
     Ok(MemoryPlan {
-        gpu_vram_bytes: resident,
+        // ds4 reads --gpu-vram as the WHOLE GPU budget (resident weights, KV and scratch, expert cache),
+        // measured: --gpu-vram 80 with a 38 GB cache gave 39.5 + 3.3 + 36.7 GiB
+        gpu_vram_bytes: resident.saturating_add(HEADROOM_BYTES).saturating_add(cache),
         cache_bytes: cache,
     })
 }
@@ -87,10 +89,10 @@ mod tests {
     #[test]
     fn the_measured_spark_split_comes_out_of_an_80_gib_budget() {
         let p = plan_memory(80 * GIB, None).unwrap();
-        assert_eq!(p.gpu_vram_bytes, RESIDENT_BYTES);
-        // 80 - 39.5 - 4 = 36.5 GiB, next to the 36.7 GiB measured
+        // the whole budget goes to ds4 as --gpu-vram; 80 - 39.5 - 4 = 36.5 GiB of it is the cache (36.7 GiB measured)
+        assert_eq!(p.gpu_vram_bytes, 80 * GIB);
         assert_eq!(p.cache_bytes, 36 * GIB + GIB / 2);
-        assert_eq!(p.claim_bytes(), 76 * GIB);
+        assert_eq!(p.claim_bytes(), 80 * GIB);
     }
 
     #[test]
@@ -98,7 +100,7 @@ mod tests {
         let a = plan_memory(90 * GIB, None).unwrap();
         let b = plan_memory(100 * GIB, None).unwrap();
         assert_eq!(b.cache_bytes - a.cache_bytes, 10 * GIB);
-        assert_eq!(a.gpu_vram_bytes, b.gpu_vram_bytes);
+        assert_eq!(b.gpu_vram_bytes - a.gpu_vram_bytes, 10 * GIB);
     }
 
     #[test]
@@ -116,7 +118,7 @@ mod tests {
     #[test]
     fn another_quantisation_brings_its_own_resident_set() {
         let p = plan_memory(60 * GIB, Some(20 * GIB)).unwrap();
-        assert_eq!(p.gpu_vram_bytes, 20 * GIB);
+        assert_eq!(p.gpu_vram_bytes, 60 * GIB);
         assert_eq!(p.cache_bytes, 36 * GIB);
         assert!(plan_memory(u64::MAX, Some(u64::MAX)).is_err());
     }
