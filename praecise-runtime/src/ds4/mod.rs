@@ -16,6 +16,8 @@
 //!   (`--gpu-vram`) and its expert cache.
 //! - [`engine`]: [`Ds4Engine`], the single-session engine over a [`Ds4Core`]
 //!   (cancellation, streaming, counts, busy refusal).
+//! - [`stage`]: layer-range stages of Ergo ([`StageRunner`], the `f32` hidden
+//!   state API; [`native::Ds4Stage`] over ds4, [`FakeStage`] for tests).
 //! - `native` (feature `ds4`): the [`Ds4Core`] over the linked ds4 library.
 //!
 //! [`Backend::Ds4`]: crate::backend::Backend::Ds4
@@ -23,12 +25,16 @@
 pub mod engine;
 #[cfg(feature = "ds4")]
 pub mod native;
+#[cfg(feature = "ds4")]
+mod native_stage;
 pub mod plan;
 pub mod probe;
+pub mod stage;
 
 pub use engine::{Ds4Core, Ds4Engine, Ds4Output, Ds4Request, Finish, Prefill};
 pub use plan::{MemoryPlan, plan_memory};
 pub use probe::{Layout, Probe, probe_file, select_backend};
+pub use stage::{ERGO_LAYERS, FakeStage, HIDDEN, StageInfo, StageRunner};
 
 /// Errors from the ds4 engine.
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +60,10 @@ pub enum Ds4Error {
         /// Context size.
         context: usize,
     },
+    /// A stage was asked for something that cannot work: a bad layer range, a
+    /// partial hidden row, too many rows, a missing embedding or head.
+    #[error("ds4 stage: {0}")]
+    Stage(String),
     /// ds4 refused or failed an operation.
     #[error("ds4: {0}")]
     Engine(String),

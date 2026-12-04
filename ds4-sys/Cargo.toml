@@ -5,7 +5,7 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Low-level bindings to antirez/ds4 (DwarfStar 4, MIT), the engine that serves Amazon Ergo from one machine by streaming experts from the SSD. ds4 is vendored as a git submodule and built by build.rs."
 links = "ds4"
-include = ["build.rs", "/src", "/ds4/*.c", "/ds4/*.h", "/ds4/*.inc", "/ds4/*.cu", "/ds4/*.cuh", "/ds4/cuda/**", "/ds4/third_party/**", "/ds4/LICENSE", "/ds4/licenses/**"]
+include = ["build.rs", "build_patch.rs", "/patches/*.patch", "/ds4/Makefile", "/src", "/ds4/*.c", "/ds4/*.h", "/ds4/*.inc", "/ds4/*.cu", "/ds4/*.cuh", "/ds4/cuda/**", "/ds4/third_party/**", "/ds4/LICENSE", "/ds4/licenses/**"]
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }

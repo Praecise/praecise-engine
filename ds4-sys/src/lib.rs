@@ -45,7 +45,7 @@ pub const DS4_THINK_NONE: c_int = 0;
 /// `DS4_SESSION_SYNC_INTERRUPTED`: the cancel callback stopped the prefill.
 pub const DS4_SESSION_SYNC_INTERRUPTED: c_int = 2;
 /// Version of the shim ABI this crate was written against.
-pub const SHIM_ABI_VERSION: c_int = 1;
+pub const SHIM_ABI_VERSION: c_int = 2;
 
 /// Mirror of `pd4_open_params` in `src/shim.c`.
 #[repr(C)]
@@ -58,6 +58,24 @@ pub struct pd4_open_params {
     pub cache_experts: u32,
     pub cache_bytes: u64,
     pub gpu_vram_bytes: u64,
+    /// 1: open only layers `layer_lo..=layer_hi` (an Ergo stage).
+    pub layer_range: c_int,
+    pub layer_lo: u32,
+    pub layer_hi: u32,
+}
+
+/// Mirror of `pd4_stage_info` in `src/shim.c`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct pd4_stage_info {
+    pub n_layer: u32,
+    pub lo: u32,
+    pub hi: u32,
+    pub hidden: u32,
+    pub vocab: u32,
+    pub n_swa: u32,
+    pub has_embedding: c_int,
+    pub has_head: c_int,
 }
 
 pub type ds4_cancel_fn = unsafe extern "C" fn(ud: *mut c_void) -> bool;
@@ -115,4 +133,42 @@ unsafe extern "C" {
     /// Returns a malloc()ed buffer of `*len` bytes; free it with `free`.
     pub fn ds4_token_text(e: *mut ds4_engine, token: c_int, len: *mut usize) -> *mut c_char;
     pub fn ds4_token_is_stop_for_think_mode(e: *mut ds4_engine, token: c_int, mode: c_int) -> bool;
+
+    /// Layer-range stage API (`src/shim.c`, over the `ds4_stage_*` functions
+    /// of the ds4 patch). Hidden states are f32, `n_tokens * hidden` floats.
+    /// All return 0 on success; a message is written to `err`.
+    pub fn pd4_stage_info_get(e: *mut ds4_engine, out: *mut pd4_stage_info) -> c_int;
+    pub fn pd4_stage_embed(
+        s: *mut ds4_session,
+        tokens: *const c_int,
+        n: u32,
+        out: *mut f32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    pub fn pd4_stage_forward(
+        s: *mut ds4_session,
+        pos0: u32,
+        n: u32,
+        hidden_in: *const f32,
+        hidden_out: *mut f32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    pub fn pd4_stage_logits(
+        s: *mut ds4_session,
+        row: *const f32,
+        logits: *mut f32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    pub fn pd4_stage_rewind(
+        s: *mut ds4_session,
+        pos: u32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    pub fn pd4_stage_max_tokens(s: *mut ds4_session) -> u32;
+    pub fn pd4_stage_pos(s: *mut ds4_session) -> u32;
+    pub fn pd4_stage_reset(s: *mut ds4_session);
 }
