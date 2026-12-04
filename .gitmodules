@@ -1,3 +1,7 @@
 [submodule "llama-cpp-sys-2/llama.cpp"]
 	path = llama-cpp-sys-2/llama.cpp
 	url = https://github.com/Praecise/llama.cpp.git
+[submodule "ds4-sys/ds4"]
+	path = ds4-sys/ds4
+	url = https://github.com/antirez/ds4
+	branch = ergo

@@ -1,0 +1,165 @@
+//! Builds the vendored ds4 (submodule `ds4/`) the way its Makefile does:
+//! `make cpu` sources and `-DDS4_NO_GPU` for the CPU build; the `cuda`
+//! feature mirrors `make cuda-spark` (CUDA_ARCH=sm_121 by default).
+//!
+//! Environment: `DS4_CUDA_ARCH` (default `sm_121`; `native` is accepted),
+//! `CUDA_HOME` (default `/usr/local/cuda`), `DS4_SYS_NO_NATIVE=1` to drop
+//! `-march=native`/`-mcpu=native` for a portable build.
+
+use std::path::{Path, PathBuf};
+
+const C_SOURCES: &[&str] = &[
+    "ds4.c",
+    "ds4_image.c",
+    "ds4_distributed.c",
+    "ds4_tp.c",
+    "ds4_ssd.c",
+    "ds4_layer_pack.c",
+];
+const CUDA_ONLY_C: &[&str] = &["ds4_engram.c"];
+const CUDA_SOURCES: &[&str] = &[
+    "ds4_cuda.cu",
+    "cuda/mmq/ds4_ggml_stubs.cu",
+    "cuda/mmq/ds4_mmq.cu",
+    "cuda/mmq/ds4_mmq_d2r.cu",
+    "cuda/mmq/quantize.cu",
+    "cuda/mmq/mmid.cu",
+    "cuda/mmq/mmvq.cu",
+    "cuda/mmq/ds4_repack.cu",
+];
+
+fn main() {
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let ds4 = root.join("ds4");
+    assert!(
+        ds4.join("ds4.c").exists(),
+        "ds4-sys/ds4 is empty: run `git submodule update --init ds4-sys/ds4`"
+    );
+    let cuda = std::env::var_os("CARGO_FEATURE_CUDA").is_some();
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let native = std::env::var_os("DS4_SYS_NO_NATIVE").is_none();
+    let apple = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|o| o == "macos");
+    assert!(
+        !apple,
+        "ds4-sys builds the CPU and CUDA backends; the Metal backend is not wired"
+    );
+
+    println!("cargo:rerun-if-changed=src/shim.c");
+    println!("cargo:rerun-if-changed=src/pd4_exit.h");
+    println!("cargo:rerun-if-env-changed=DS4_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    println!("cargo:rerun-if-env-changed=DS4_SYS_NO_NATIVE");
+
+    let mut c = cc::Build::new();
+    c.include(&ds4)
+        .flag("-include")
+        .flag(root.join("src/pd4_exit.h").to_str().expect("utf-8 path"))
+        .std("c99")
+        .opt_level(3)
+        .debug(true)
+        .define("_GNU_SOURCE", None)
+        .flag("-ffast-math")
+        .flag("-fno-finite-math-only")
+        .flag_if_supported("-Wno-unused-function")
+        .flag_if_supported("-Wno-unused-parameter")
+        .flag_if_supported("-Wno-sign-compare")
+        .warnings(false)
+        .pic(true);
+    if native {
+        c.flag_if_supported("-march=native");
+    }
+    for f in C_SOURCES {
+        c.file(ds4.join(f));
+    }
+    if cuda {
+        for f in CUDA_ONLY_C {
+            c.file(ds4.join(f));
+        }
+    } else {
+        c.define("DS4_NO_GPU", None);
+    }
+    c.file(root.join("src/shim.c"));
+    let mut objects = c.compile_intermediates();
+
+    if cuda {
+        let home = PathBuf::from(
+            std::env::var_os("CUDA_HOME").unwrap_or_else(|| "/usr/local/cuda".into()),
+        );
+        let arch = std::env::var("DS4_CUDA_ARCH").unwrap_or_else(|_| "sm_121".into());
+        let mut nv = cc::Build::new();
+        nv.cuda(true)
+            .cudart("none")
+            .include(&ds4)
+            .include(ds4.join("cuda/mmq"))
+            .flag("-std=c++17")
+            .flag("-O3")
+            .flag("-lineinfo")
+            .flag("--use_fast_math")
+            .flag("-Xcompiler")
+            .flag("-pthread")
+            .pic(true)
+            .warnings(false);
+        match arch.as_str() {
+            "sm_120" | "sm_120a" => {
+                nv.flag("-gencode")
+                    .flag("arch=compute_120a,code=sm_120a")
+                    .flag("-DDS4_CUDA_HAVE_MXF4=1");
+            }
+            "sm_121" | "sm_121a" => {
+                nv.flag("-gencode")
+                    .flag("arch=compute_121a,code=sm_121a")
+                    .flag("-DDS4_CUDA_HAVE_MXF4=1");
+            }
+            other => {
+                nv.flag(format!("-arch={other}"));
+            }
+        }
+        if native {
+            nv.flag("-Xcompiler").flag("-march=native");
+        }
+        for f in CUDA_SOURCES {
+            nv.file(ds4.join(f));
+        }
+        // cc compiles several CUDA files with -dc (relocatable device code),
+        // and its own compile() would then device-link them; this build makes
+        // one archive of everything itself, so it does that step too.
+        let cuda_objects = nv.compile_intermediates();
+        let dlink = out.join("ds4_dlink.o");
+        let mut link = nv.get_compiler().to_command();
+        link.arg("--device-link").arg("-o").arg(&dlink).args(&cuda_objects);
+        let status = link.status().expect("nvcc could not run");
+        assert!(status.success(), "nvcc --device-link failed");
+        objects.extend(cuda_objects);
+        objects.push(dlink);
+        for dir in [
+            "lib64",
+            "targets/sbsa-linux/lib",
+            "targets/x86_64-linux/lib",
+        ] {
+            let p = home.join(dir);
+            if p.exists() {
+                println!("cargo:rustc-link-search=native={}", p.display());
+            }
+        }
+        println!("cargo:rustc-link-lib=dylib=cudart");
+        println!("cargo:rustc-link-lib=dylib=cublas");
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    }
+
+    archive(&out, &objects);
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=ds4");
+    println!("cargo:rustc-link-lib=dylib=m");
+    println!("cargo:rustc-link-lib=dylib=pthread");
+}
+
+/// One archive for the C and CUDA objects, so the order they are listed in
+/// never matters to the linker (they call each other).
+fn archive(out: &Path, objects: &[PathBuf]) {
+    let lib = out.join("libds4.a");
+    let _ = std::fs::remove_file(&lib);
+    let mut ar = cc::Build::new().get_archiver();
+    ar.arg("crs").arg(&lib).args(objects);
+    let status = ar.status().expect("the archiver could not run");
+    assert!(status.success(), "archiving ds4 failed");
+}
