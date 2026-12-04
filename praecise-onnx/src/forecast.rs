@@ -1207,7 +1207,11 @@ mod tests {
             .iter()
             .position(|l| (*l - 0.5).abs() < 1e-6)
             .expect("the levels hold the median");
-        assert_eq!(median, rows / 2, "the median is the middle row of either head");
+        assert_eq!(
+            median,
+            rows / 2,
+            "the median is the middle row of either head"
+        );
 
         // The point forecast must be the median series, not some other row.
         assert_eq!(out.point, out.quantiles[median]);
@@ -1279,14 +1283,20 @@ mod tests {
         covariate.truncate(past - 40);
         covariate.extend(std::iter::repeat_n(0.0, 40));
         let history: Vec<f32> = covariate.iter().map(|c| 100.0 + 40.0 * c).collect();
-        let future: Vec<f32> = (0..horizon).map(|i| if i < 16 { 1.0 } else { 0.0 }).collect();
+        let future: Vec<f32> = (0..horizon)
+            .map(|i| if i < 16 { 1.0 } else { 0.0 })
+            .collect();
         let truth: Vec<f32> = future.iter().map(|c| 100.0 + 40.0 * c).collect();
         let cfg = ForecastConfig {
             horizon,
             ..Default::default()
         };
         let mae = |got: &[f32]| -> f32 {
-            got.iter().zip(&truth).map(|(g, t)| (g - t).abs()).sum::<f32>() / horizon as f32
+            got.iter()
+                .zip(&truth)
+                .map(|(g, t)| (g - t).abs())
+                .sum::<f32>()
+                / horizon as f32
         };
 
         let blind = model
