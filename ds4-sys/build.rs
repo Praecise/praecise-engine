@@ -110,6 +110,20 @@ fn main() {
             std::env::var_os("CUDA_HOME").unwrap_or_else(|| "/usr/local/cuda".into()),
         );
         let arch = std::env::var("DS4_CUDA_ARCH").unwrap_or_else(|_| "sm_121".into());
+        // The host crate may set C++ flags for its own C++ dependencies (a forced `-include cstdint`
+        // for rocksdb under GCC 13, path maps). `cc` concatenates every matching variant onto the nvcc
+        // command, and the forced include breaks nvcc's host pass over the CUDA headers
+        // (redefinition of std::__terminate). The nvcc build is fully described here, so it takes none.
+        for (key, _) in std::env::vars_os() {
+            let k = key.to_string_lossy();
+            if k.starts_with("CXXFLAGS")
+                || k.starts_with("HOST_CXXFLAGS")
+                || k.starts_with("TARGET_CXXFLAGS")
+            {
+                // SAFETY: a build script is single-threaded at this point.
+                unsafe { std::env::remove_var(&key) };
+            }
+        }
         let mut nv = cc::Build::new();
         nv.cuda(true)
             .cudart("none")
