@@ -92,3 +92,7 @@ image-gen = ["bundled-llama", "dep:praecise-diffusion"]
 [[example]]
 name = "ds4_ask"
 required-features = ["ds4"]
+
+[[example]]
+name = "ds4_stage_check"
+required-features = ["ds4"]

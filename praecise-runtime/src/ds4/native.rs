@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ds4_sys as sys;
 
 use super::engine::{Ds4Core, Ds4Engine, Prefill};
+pub use super::native_stage::Ds4Stage;
 use super::plan::{DEFAULT_CONTEXT, MemoryPlan};
 use super::probe::{Layout, probe_file};
 use super::{Ds4Error, Result};
@@ -72,6 +73,18 @@ static FAILED_OPEN: AtomicBool = AtomicBool::new(false);
 /// cannot be created. An open ds4 abandoned with `exit()` fails every later
 /// open of the process; restart the host.
 pub fn open(path: &Path, options: &OpenOptions) -> Result<Ds4Engine<NativeCore>> {
+    let (engine, session) = open_raw(path, options, None)?;
+    Ok(Ds4Engine::new(NativeCore { engine, session }))
+}
+
+/// Open the model and its session: all layers, or the stage `range`
+/// (inclusive). Shared by [`open`] and [`Ds4Stage`]; the failed-open flag and
+/// the ds4 process lock are the same for both.
+pub(super) fn open_raw(
+    path: &Path,
+    options: &OpenOptions,
+    range: Option<(u32, u32)>,
+) -> Result<(*mut sys::ds4_engine, *mut sys::ds4_session)> {
     if FAILED_OPEN.load(Ordering::Relaxed) {
         return Err(Ds4Error::Engine(
             "an earlier ds4 open failed in this process; restart the host".into(),
@@ -109,6 +122,9 @@ pub fn open(path: &Path, options: &OpenOptions) -> Result<Ds4Engine<NativeCore>>
         cache_experts: 0,
         cache_bytes: options.memory.cache_bytes,
         gpu_vram_bytes: options.memory.gpu_vram_bytes,
+        layer_range: c_int::from(range.is_some()),
+        layer_lo: range.map_or(0, |r| r.0),
+        layer_hi: range.map_or(0, |r| r.1),
     };
     let mut engine = std::ptr::null_mut();
     // SAFETY: `c_path` and `params` outlive the call; `engine` is an out slot.
@@ -135,7 +151,7 @@ pub fn open(path: &Path, options: &OpenOptions) -> Result<Ds4Engine<NativeCore>>
             "could not create a session of {ctx} tokens (code {rc})"
         )));
     }
-    Ok(Ds4Engine::new(NativeCore { engine, session }))
+    Ok((engine, session))
 }
 
 impl Drop for NativeCore {

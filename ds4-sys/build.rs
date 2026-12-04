@@ -1,4 +1,5 @@
-//! Builds the vendored ds4 (submodule `ds4/`) the way its Makefile does:
+//! Builds the vendored ds4 (submodule `ds4/`, plus the patches of `patches/`
+//! applied to a copy of it in `OUT_DIR`) the way its Makefile does:
 //! `make cpu` sources and `-DDS4_NO_GPU` for the CPU build; the `cuda`
 //! feature mirrors `make cuda-spark` (CUDA_ARCH=sm_121 by default).
 //!
@@ -7,6 +8,8 @@
 //! `-march=native`/`-mcpu=native` for a portable build.
 
 use std::path::{Path, PathBuf};
+
+mod build_patch;
 
 const C_SOURCES: &[&str] = &[
     "ds4.c",
@@ -30,13 +33,31 @@ const CUDA_SOURCES: &[&str] = &[
 
 fn main() {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let ds4 = root.join("ds4");
+    let submodule = root.join("ds4");
     assert!(
-        ds4.join("ds4.c").exists(),
+        submodule.join("ds4.c").exists(),
         "ds4-sys/ds4 is empty: run `git submodule update --init ds4-sys/ds4`"
     );
     let cuda = std::env::var_os("CARGO_FEATURE_CUDA").is_some();
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    // Build from a patched COPY of the submodule sources; the checkout itself
+    // is never modified. A patch that does not apply fails the build.
+    let ds4 = out.join("ds4-patched");
+    let applied = build_patch::stage_and_patch(&submodule, &ds4, &root.join("patches"))
+        .unwrap_or_else(|e| {
+            panic!(
+                "
+
+{e}
+"
+            )
+        });
+    for p in &applied {
+        println!(
+            "cargo:warning=ds4-sys: applied {}",
+            p.file_name().unwrap().to_string_lossy()
+        );
+    }
     let native = std::env::var_os("DS4_SYS_NO_NATIVE").is_none();
     let apple = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|o| o == "macos");
     assert!(
@@ -45,6 +66,9 @@ fn main() {
     );
 
     println!("cargo:rerun-if-changed=src/shim.c");
+    println!("cargo:rerun-if-changed=build_patch.rs");
+    println!("cargo:rerun-if-changed=patches");
+    println!("cargo:rerun-if-changed=ds4");
     println!("cargo:rerun-if-changed=src/pd4_exit.h");
     println!("cargo:rerun-if-env-changed=DS4_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
@@ -126,7 +150,10 @@ fn main() {
         let cuda_objects = nv.compile_intermediates();
         let dlink = out.join("ds4_dlink.o");
         let mut link = nv.get_compiler().to_command();
-        link.arg("--device-link").arg("-o").arg(&dlink).args(&cuda_objects);
+        link.arg("--device-link")
+            .arg("-o")
+            .arg(&dlink)
+            .args(&cuda_objects);
         let status = link.status().expect("nvcc could not run");
         assert!(status.success(), "nvcc --device-link failed");
         objects.extend(cuda_objects);

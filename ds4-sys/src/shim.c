@@ -36,9 +36,12 @@ typedef struct {
     uint32_t cache_experts;     /* 0: by bytes or the ds4 default */
     uint64_t cache_bytes;       /* 0: by experts or the ds4 default */
     uint64_t gpu_vram_bytes;    /* CUDA: resident budget (ds4 --gpu-vram); 0: none given */
+    int layer_range;            /* 1: open only layers layer_lo..layer_hi (a stage) */
+    uint32_t layer_lo;
+    uint32_t layer_hi;
 } pd4_open_params;
 
-int pd4_abi_version(void) { return 1; }
+int pd4_abi_version(void) { return 2; }
 
 int pd4_open(const char *model_path, const pd4_open_params *p, ds4_engine **out) {
     ds4_engine_options o;
@@ -53,6 +56,9 @@ int pd4_open(const char *model_path, const pd4_open_params *p, ds4_engine **out)
     o.ssd_streaming = p->ssd_streaming != 0;
     o.ssd_streaming_cache_experts = p->cache_experts;
     o.ssd_streaming_cache_bytes = p->cache_bytes;
+    o.layer_range = p->layer_range != 0;
+    o.layer_lo = p->layer_lo;
+    o.layer_hi = p->layer_hi;
     jmp_buf jb;
     if (setjmp(jb)) {
         guard = NULL;
@@ -87,3 +93,42 @@ int pd4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     guard = NULL;
     return rc;
 }
+
+/* ---- Ergo stage API: plain-C views of ds4_stage_*, f32 hidden states only
+ * (bf16 transport failed the strict equivalence check). ---- */
+typedef struct {
+    uint32_t n_layer, lo, hi, hidden, vocab, n_swa;
+    int has_embedding, has_head;
+} pd4_stage_info;
+
+int pd4_stage_info_get(ds4_engine *e, pd4_stage_info *out) {
+    ds4_stage_info i;
+    memset(&i, 0, sizeof(i));
+    int rc = ds4_stage_get_info(e, &i);
+    if (rc) return rc;
+    out->n_layer = i.n_layer; out->lo = i.lo; out->hi = i.hi;
+    out->hidden = i.hidden; out->vocab = i.vocab; out->n_swa = i.n_swa;
+    out->has_embedding = i.has_embedding; out->has_head = i.has_head;
+    return 0;
+}
+
+int pd4_stage_embed(ds4_session *s, const int *tokens, uint32_t n, float *out, char *err, size_t errlen) {
+    return ds4_stage_embed(s, tokens, n, out, DS4_STAGE_F32, err, errlen);
+}
+
+int pd4_stage_forward(ds4_session *s, uint32_t pos0, uint32_t n, const float *in, float *out, char *err,
+                      size_t errlen) {
+    return ds4_stage_forward(s, pos0, n, in, out, DS4_STAGE_F32, err, errlen);
+}
+
+int pd4_stage_logits(ds4_session *s, const float *row, float *logits, char *err, size_t errlen) {
+    return ds4_stage_logits(s, row, DS4_STAGE_F32, logits, err, errlen);
+}
+
+int pd4_stage_rewind(ds4_session *s, uint32_t pos, char *err, size_t errlen) {
+    return ds4_stage_rewind(s, pos, err, errlen);
+}
+
+uint32_t pd4_stage_max_tokens(ds4_session *s) { return ds4_stage_max_tokens(s); }
+uint32_t pd4_stage_pos(ds4_session *s) { return ds4_stage_pos(s); }
+void pd4_stage_reset(ds4_session *s) { ds4_stage_reset(s); }
