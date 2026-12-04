@@ -120,7 +120,17 @@ fn main() {
         for f in CUDA_SOURCES {
             nv.file(ds4.join(f));
         }
-        objects.extend(nv.compile_intermediates());
+        // cc compiles several CUDA files with -dc (relocatable device code),
+        // and its own compile() would then device-link them; this build makes
+        // one archive of everything itself, so it does that step too.
+        let cuda_objects = nv.compile_intermediates();
+        let dlink = out.join("ds4_dlink.o");
+        let mut link = nv.get_compiler().to_command();
+        link.arg("--device-link").arg("-o").arg(&dlink).args(&cuda_objects);
+        let status = link.status().expect("nvcc could not run");
+        assert!(status.success(), "nvcc --device-link failed");
+        objects.extend(cuda_objects);
+        objects.push(dlink);
         for dir in [
             "lib64",
             "targets/sbsa-linux/lib",
