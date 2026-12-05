@@ -1,6 +1,6 @@
 [package]
 name = "praecise-perception"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Praecise Engine perception: video in, per-frame object tracks out. An ONNX detector (RF-DETR or D-FINE) on every decoded frame, a ByteTrack multi-object tracker, and optional NVIDIA Metropolis nv.Frame protobuf output."

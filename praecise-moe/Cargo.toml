@@ -1,6 +1,6 @@
 [package]
 name = "praecise-moe"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Praecise Engine expert-parallel MoE execution: per-expert SwiGLU FFNs from safetensors blobs, top-k gating, GGUF block-quantized expert weights, a byte-bounded expert residency cache, and the combine step, on the CPU, CUDA (cuBLAS) or any other GPU through wgpu."

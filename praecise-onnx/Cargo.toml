@@ -1,6 +1,6 @@
 [package]
 name = "praecise-onnx"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Praecise Engine ONNX model families: speech-to-text, object detection, promptable and text-prompted segmentation, image encoders, time-series forecasting and text embedding, on ONNX Runtime with the execution provider the machine's GPU needs."

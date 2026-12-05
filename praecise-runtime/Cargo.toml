@@ -1,6 +1,6 @@
 [package]
 name = "praecise-runtime"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Praecise Engine runtime: the ModelBackend trait, typed decisions, speculative decode (DFlash/MTP), sampling, and the backend-agnostic inference API. Sits on top of a backend (llama.cpp first) that is either bundled or provided by the host."
