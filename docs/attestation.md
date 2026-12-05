@@ -101,3 +101,35 @@ The whole network is one stage (layers 0..23). A step is one stage call: step 0 
 - Spot check at 250000 ppm (seed 7): stages 4 and 9 of 25 were selected (2 of 25, replayed in 0.5 s), both Match. The tampered stage 12 was not selected, so a 25 percent sample missed that one tamper; at 1000000 ppm all 25 are selected.
 
 Caveats: one process, one machine, one run; a replay on a different GPU, driver or batch split was not tried and would not be expected to match bit for bit. When a step is replayed by rebuilding the context in a different batch split than it was recorded with, logits differ by up to about 0.5 on a small model (seen in a dry run on SmolLM2-135M), so exact replay needs the same execution path. The model digest passed was the verified Hugging Face sha256 of the file, not `model_digest_of_files`.
+
+## Audit policy: commit, then sample
+
+`AuditPolicy`, `ChainCommitment`, `AuditPlan`, `NodeAuditRecord` and `AuditVerdict` (in `attestation.rs`) decide which stages of a request are replayed and what happens to the result. They sit on `SpotCheckSampler` and `verify_stage`; nothing replaces them.
+
+Order of events:
+
+1. The node runs its stages and attests each. `ChainCommitment::commit(&stages)` fixes the chain digest and the stage count.
+2. Only then `AuditPlan::new(policy, node, commitment, beacon, request_id)` derives the sampling seed: `SHA-256(domain, chain digest, stage count, beacon)`, first 8 bytes. The constructor takes the commitment, so no plan, and no seed, exists before the chain is fixed. The beacon is caller-supplied randomness published after the commitment; without one the seed is a hash of the committed chain alone.
+3. Each stage `s` is selected with `SpotCheckSampler(seed, rate(s))`. The caller replays the selected stages and passes the `VerifyOutcome`s to `AuditPlan::evaluate`.
+4. `AuditVerdict`: `Release` (every selected stage passed: `Match` or `WithinTolerance`), `Hold { awaiting }` (a selected stage has no outcome yet, or came back `Incomparable`, which is neither a pass nor proof of tampering), `Reject { failed }` (a `Mismatch`). The caller holds the result until `Release`. `AuditPolicy::record` updates the node's record from the verdict.
+
+Rate for a stage of a node: the stage's override or `base_rate_ppm`; raised to `unproven_min_rate_ppm` while the node is not proven (proven means `proven_after_clean` clean audits and no mismatch); multiplied by `escalation_factor` for each recorded mismatch, capped at 100 percent; and 100 percent (full re-execution) once mismatches reach `full_reexecution_after`. Defaults: base 1 percent, unproven floor 10 percent, proven after 20 clean audits, factor 4, full re-execution after 3 mismatches. These defaults are choices, not calibrated values.
+
+Formula: stages are selected independently at their rate, so a node that tampers with one stage at rate `r` is caught with probability `r`, and with `k` tampered stages at that rate with `1 - (1 - r)^k`. Unit test, one tampered stage of 20, detection counted over 20000 different beacons on the same committed chain (CPU, 5 Dec 2026):
+
+| rate | measured detection |
+|---|---|
+| 0.010 | 0.0095 |
+| 0.050 | 0.0473 |
+| 0.100 | 0.0991 |
+| 0.250 | 0.2516 |
+| 0.500 | 0.4999 |
+
+The test asserts each is within 4 standard deviations of `r`. Two tampered stages at 0.10 match `1 - 0.9^2 = 0.19` the same way. At 100 percent the tampered stage is always selected (tested for every position).
+
+Limits:
+
+- Detection is probabilistic. A single tampered stage at rate `r` is missed with probability `1 - r`. This is a deterrent with a stated probability, not a proof that the output is right.
+- Without a beacon the seed is a function of the chain, so a node that can try many variants of its outputs can compute the selection for each and submit one that avoids the sample. Each try costs it a full execution, which bounds the gain; a beacon published after the commitment removes it, provided the beacon is not under the node's control.
+- A pass covers only the replayed stages, only as far as `verify_stage` can compare them (see "What a Match proves"). Replays on other hardware need `Tolerance`, which is not calibrated.
+- Rates, the escalation factor and the thresholds are policy settings, not measured against any real attacker.
