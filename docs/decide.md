@@ -182,3 +182,25 @@ Hardware: GB10 DGX Spark (driver 580.178.04, CUDA 13.0), llama.cpp b88457d, all 
 Generate-and-parse: greedy, 2.7 generated tokens per decision, 0 unparsed replies. Accuracy is identical for all four methods (33 of 38). Rotation removes the order flips (5.3 to 0.0) and moves one question from choice to yes/no; on the position-sensitive pairs gold-first accuracy is 100 percent with a fixed order and 75 percent with rotation, gold-last 0 percent in all. Nearly every answer is in the top confidence bin (mean confidence 0.9999 against accuracy 0.868), so the model is over-confident, as the Gemma 4 CPU models were. Cost of all rotations: 2.2x the fixed order.
 
 Shared state (15 questions on 5 messages): one request per message against separate requests, fixed order: 20.5 against 11.1 decisions/s (input tokens 1998 to 1254, 930 reused), same argmax everywhere; all rotations 5.8 against 5.2 decisions/s. Against the Gemma 4 CPU numbers (server3, loaded, 8 threads) the GPU is about 34 times faster per decision in fixed order than E4B (0.082 s against 2.81 s) at comparable accuracy (E4B 92.8 on 152 questions; different model and subset, not a like-for-like comparison).
+
+## Calibration, abstain and the option-subset ensemble
+
+`decide_calibration` (new module, pure functions) and two opt-in settings on `DecideConfig`.
+
+- Calibrated confidence. Temperature scaling is the existing `DecideConfig::temperature`. `fit_temperature(samples)` fits it: one scalar minimising the negative log-likelihood of the right option on a held-out split (golden-section search over `[0.05, 20]`). It never changes the arg-max, so accuracy is unchanged; only the confidence moves. Each answer now carries `top_probability`, the probability of the answer given at the configured temperature (for yes/no the larger of the two). `ece` computes the expected calibration error over equal-width bins; `split_even_odd` gives the two halves for a fit-on-one, score-on-the-other check. The example's own bin code predates the module and still reports the raw `ece_10_bins`.
+- Abstain or escalate. `DecideConfig::abstain_below: Option<f64>`: an answer whose `top_probability` is under it has `abstain: true`. The caller escalates to a larger model or a person. Default off.
+- Option-subset ensemble (opt-in, in the style of the Self-Ensemble paper, whose figures were not reproduced here). `DecideConfig::subset_ensemble = Some(SubsetEnsemble { rounds, subset_size })` replaces the order policy for choice questions with more options than `subset_size`: each prompt lists a random subset (deterministic in `seed` and the question id; the first `ceil(n / size)` subsets cover every option), and an option's log-probability is averaged over the subsets that held it. `orders` in the answer then lists the subsets. It costs one prompt per subset. Whether it improves accuracy was not measured here; only its mechanics are tested.
+
+Tests use the toy backend and synthetic logits: ECE known values, an over-sharp synthetic model whose ECE falls by more than half on the held-out half after the fit, an under-confident one fitting `T < 1`, abstaining raising accuracy on the kept answers, subset coverage and determinism, the abstain flag on a flat versus a clear question.
+
+### Measured: ECE before and after (CPU, 5 Dec 2026)
+
+Gemma 4 E2B-it Q4_K_M, CPU only (8 threads, nice 10), `decide_eval` on all 152 questions of `evals/decide/decide-eval-v1.json`. Two-fold: temperature fitted on the even items and scored on the odd items, then the reverse; ECE (10 bins) pooled over the scored halves. Accuracy is identical before and after, as it must be.
+
+| method | accuracy | ECE before (T = 1) | ECE after | fitted T (two folds) |
+|---|---|---|---|---|
+| fixed order | 0.868 | 0.109 | 0.034 | 2.75, 2.83 |
+| 2 rotations | 0.829 | 0.147 | 0.044 | 3.03, 2.99 |
+| all rotations | 0.836 | 0.136 | 0.039 | 3.04, 2.80 |
+
+The model is over-confident at T = 1 and a temperature near 3 removes most of the gap on these items. One model, one set of 152 questions written by one author, two folds: the numbers show the mechanism works here, not what it will do on another model or other questions. The abstain threshold and the subset ensemble were not run on the model.

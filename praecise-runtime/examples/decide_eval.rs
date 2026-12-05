@@ -20,6 +20,7 @@ use std::time::Instant;
 use praecise_runtime::decide::{decide, option_orders, user_prompt, DecideConfig, DecideRequest, OrderPolicy, SYSTEM_PROMPT};
 use praecise_runtime::llama_backend::LlamaCppBackend;
 use praecise_runtime::model_backend::{BackendBudget, ModelBackend, ModelSpec, SampleParams};
+use praecise_runtime::decide_calibration as cal;
 use praecise_runtime::ModelFingerprint;
 use serde_json::{json, Value};
 
@@ -276,6 +277,7 @@ fn main() {
         let mut flips = 0usize;
         let mut flips_ps = (0usize, 0usize);
         let mut calib = Calib::default();
+        let mut cal_samples: Vec<(Vec<f64>, usize)> = Vec::new();
         let mut brier = 0.0;
         let mut score_within1 = 0usize;
         let mut score_n = 0usize;
@@ -308,6 +310,7 @@ fn main() {
                 slot.1 += usize::from(ok);
             }
             calib.add(base.probs[pred], ok);
+            cal_samples.push((base.probs.iter().map(|p| p.max(1e-12).ln()).collect(), truth));
             brier += base.probs.iter().enumerate().map(|(i, p)| (p - f64::from(u8::from(i == truth))).powi(2)).sum::<f64>();
             gold_prob_sum += base.probs[truth];
             if item.kind == "score" {
@@ -317,6 +320,29 @@ fn main() {
             detail.entry(item.id.clone()).or_default().push(json!({"method": name, "pred": pred, "truth": truth, "probs": base.probs, "rev_pred": argmax(&rev.probs)}));
         }
         let n = items.len() as f64;
+        // Temperature scaling, two-fold: fit on one half (even items) and score
+        // on the other (odd items), then the reverse; ECE pooled over both
+        // scored halves, before (T = 1) and after.
+        let (ha, hb) = cal::split_even_odd(&cal_samples);
+        let (mut before, mut after, mut temps) = (Vec::new(), Vec::new(), Vec::new());
+        for (fit, test) in [(&ha, &hb), (&hb, &ha)] {
+            let t = cal::fit_temperature(fit);
+            temps.push(t);
+            for (l, truth) in test {
+                for (t_use, out) in [(1.0, &mut before), (t, &mut after)] {
+                    let p = cal::softmax(l, t_use).expect("finite");
+                    let best = argmax(&p);
+                    out.push((cal::top_probability(&p), best == *truth));
+                }
+            }
+        }
+        let calibration = json!({
+            "folds": "fit on even items, score on odd, and the reverse",
+            "temperatures": temps,
+            "ece_10_bins_before": cal::ece(&before, 10),
+            "ece_10_bins_after": cal::ece(&after, 10),
+            "accuracy_before_equals_after": before.iter().map(|x| x.1).collect::<Vec<_>>() == after.iter().map(|x| x.1).collect::<Vec<_>>(),
+        });
         methods.insert(
             name.into(),
             json!({
@@ -328,6 +354,7 @@ fn main() {
                 "position_sensitive_accuracy_gold_last": ps_last.1 as f64 / ps_last.0.max(1) as f64,
                 "score_within_one": score_within1 as f64 / score_n.max(1) as f64,
                 "ece_10_bins": calib.ece(),
+                "calibration_holdout": calibration,
                 "brier": brier / n,
                 "mean_probability_of_truth": gold_prob_sum / n,
                 "mean_confidence": calib.bins.iter().map(|b| b.1).sum::<f64>() / n,

@@ -58,6 +58,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::attestation::Digest32;
+use crate::decide_calibration::{SubsetEnsemble, should_abstain, subset_orders, top_probability};
 use crate::decision_types::{
     Answer, DecisionOption, MAX_QUESTIONS, Question, QuestionKind, answer_from_probabilities,
 };
@@ -251,6 +252,15 @@ pub struct AnswerOut {
     /// its weights' identity.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub decision_digest: Option<String>,
+    /// The probability of the answer given, at `DecideConfig::temperature`:
+    /// a calibrated confidence when the temperature was fitted (see
+    /// `decide_calibration`). For a yes/no question the larger of the two.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub top_probability: Option<f64>,
+    /// True when `DecideConfig::abstain_below` is set and `top_probability`
+    /// is under it: the caller should escalate instead of acting.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub abstain: bool,
 }
 
 /// Tokens a request used.
@@ -435,6 +445,13 @@ pub struct DecideConfig {
     pub deterministic: bool,
     /// The system text; [`SYSTEM_PROMPT`] when `None`.
     pub system: Option<String>,
+    /// Flag an answer as `abstain` when its top probability is below this.
+    pub abstain_below: Option<f64>,
+    /// Opt-in option-subset ensemble for choice questions with more options
+    /// than the subset size. It replaces `order` for those questions: each
+    /// prompt lists a random subset, and an option's log-probability is
+    /// averaged over the subsets that held it. Other questions use `order`.
+    pub subset_ensemble: Option<SubsetEnsemble>,
 }
 
 impl Default for DecideConfig {
@@ -446,6 +463,8 @@ impl Default for DecideConfig {
             digest_decimals: 6,
             deterministic: false,
             system: None,
+            abstain_below: None,
+            subset_ensemble: None,
         }
     }
 }
@@ -667,7 +686,14 @@ pub fn decide<B: ModelBackend>(
     let (state, questions) = request.prepared()?;
     let orders: Vec<Vec<Vec<usize>>> = questions
         .iter()
-        .map(|q| option_orders(q.options.len(), &config.order, config.seed))
+        .map(|q| match &config.subset_ensemble {
+            Some(e) if q.kind == QuestionKind::Choice && q.options.len() > e.subset_size.max(2) => {
+                // The subsets depend on the question as well as the seed.
+                let mix = q.id.bytes().fold(config.seed, |h, b| h.wrapping_mul(0x100_0000_01B3) ^ u64::from(b));
+                Ok(subset_orders(q.options.len(), e, mix))
+            }
+            _ => option_orders(q.options.len(), &config.order, config.seed),
+        })
         .collect::<Result<_, _>>()?;
     let system = config.system.as_deref().unwrap_or(SYSTEM_PROMPT);
     let model = backend.model_digest();
@@ -722,9 +748,11 @@ pub fn decide<B: ModelBackend>(
     }
 
     let mut sums: Vec<Vec<f64>> = questions.iter().map(|q| vec![0.0; q.options.len()]).collect();
+    let mut counts: Vec<Vec<u32>> = questions.iter().map(|q| vec![0; q.options.len()]).collect();
     for (&(qi, oi), tokens) in variants.iter().zip(&prompts) {
         let q = &questions[qi];
-        let n = q.options.len();
+        // A subset prompt lists fewer options than the question has.
+        let n = orders[qi][oi].len();
         if let Some((st, ns)) = store.as_mut() {
             let r = prefill_cached(st, backend, SEQ, ns, tokens, Some(shared), &cancel).map_err(prefix_err)?;
             usage.input_tokens += (tokens.len() - r.restored) as u64;
@@ -748,18 +776,26 @@ pub fn decide<B: ModelBackend>(
         let p = log_softmax(&logits, config.temperature).ok_or_else(|| DecideError::NonFinite { question: q.id.clone() })?;
         for (pos, &orig) in orders[qi][oi].iter().enumerate() {
             sums[qi][orig] += p[pos];
+            counts[qi][orig] += 1;
         }
     }
 
     let mut answers = BTreeMap::new();
     for (qi, q) in questions.iter().enumerate() {
-        let count = orders[qi].len() as f64;
-        let mean_logs: Vec<f64> = sums[qi].iter().map(|s| s / count).collect();
+        let mean_logs: Vec<f64> =
+            sums[qi].iter().zip(&counts[qi]).map(|(s, &c)| s / f64::from(c.max(1))).collect();
         let p = normalize_log(&mean_logs);
         let digest = model.map(|m| {
             decision_digest(&m, &state, system, q, &orders[qi], config.temperature, config.digest_decimals, &p).to_hex()
         });
-        answers.insert(q.id.clone(), to_out(answer_from_probabilities(q, &p, 0), orders[qi].clone(), digest));
+        let mut out = to_out(answer_from_probabilities(q, &p, 0), orders[qi].clone(), digest);
+        let top = match (q.kind, out.noul) {
+            (QuestionKind::Noul, Some(yes)) => yes.max(1.0 - yes),
+            _ => top_probability(&p),
+        };
+        out.top_probability = Some(top);
+        out.abstain = config.abstain_below.is_some_and(|t| should_abstain(top, t));
+        answers.insert(q.id.clone(), out);
     }
     Ok(DecideResponse { model: request.model.clone(), answers, usage })
 }
@@ -775,6 +811,8 @@ fn to_out(a: Answer, orders: Vec<Vec<usize>>, decision_digest: Option<String>) -
         legend: a.legend.into_iter().collect(),
         orders,
         decision_digest,
+        top_probability: None,
+        abstain: false,
     }
 }
 
@@ -1227,5 +1265,55 @@ mod tests {
         assert_eq!(v["usage"]["output_tokens"], 0);
         let back: DecideResponse = serde_json::from_value(v).unwrap();
         assert_eq!(back, r);
+    }
+
+    #[test]
+    fn abstain_flags_a_flat_answer_and_not_a_clear_one() {
+        let req = request(
+            "s",
+            vec![
+                ("flat", choice(&[("x", "[q=1]"), ("y", "[q=1]"), ("z", "[q=1]")])),
+                ("clear", choice(&[("x", "[q=0]"), ("y", "[q=9]"), ("z", "[q=0]")])),
+            ],
+        );
+        let cfg = DecideConfig { abstain_below: Some(0.6), ..DecideConfig::default() };
+        let r = run(&mut Toy::new(), &req, &cfg);
+        assert!(r.answers["flat"].abstain);
+        assert!((r.answers["flat"].top_probability.unwrap() - 1.0 / 3.0).abs() < 1e-9);
+        assert!(!r.answers["clear"].abstain);
+        // no threshold, no flag
+        let r = run(&mut Toy::new(), &req, &DecideConfig::default());
+        assert!(!r.answers["flat"].abstain && r.answers["flat"].top_probability.is_some());
+    }
+
+    #[test]
+    fn a_higher_temperature_lowers_the_reported_confidence() {
+        let req = request("s", vec![("q", choice(&[("x", "[q=0]"), ("y", "[q=3]"), ("z", "[q=0]")]))]);
+        let at = |t: f32| run(&mut Toy::new(), &req, &DecideConfig { temperature: t, ..DecideConfig::default() });
+        assert!(at(3.0).answers["q"].top_probability.unwrap() < at(1.0).answers["q"].top_probability.unwrap());
+    }
+
+    #[test]
+    fn the_subset_ensemble_keeps_the_best_option_and_lists_fewer_options() {
+        let req = request(
+            "s",
+            vec![("q", choice(&[("a", "[q=0]"), ("b", "[q=0]"), ("c", "[q=5]"), ("d", "[q=0]"), ("e", "[q=0]")]))],
+        );
+        let cfg = DecideConfig {
+            subset_ensemble: Some(SubsetEnsemble { rounds: 6, subset_size: 3 }),
+            ..DecideConfig::default()
+        };
+        let r = run(&mut Toy::new(), &req, &cfg);
+        let a = &r.answers["q"];
+        assert_eq!(a.choice.as_deref(), Some("c"));
+        assert!(a.orders.len() >= 6 && a.orders.iter().all(|o| o.len() == 3));
+        let sum: f64 = a.probabilities.values().sum();
+        assert!((sum - 1.0).abs() < 1e-9);
+        // deterministic for a seed
+        assert_eq!(r, run(&mut Toy::new(), &req, &cfg));
+        // a question at or under the subset size is asked whole
+        let small = request("s", vec![("q", choice(&[("a", "[q=0]"), ("b", "[q=2]"), ("c", "[q=0]")]))]);
+        let r = run(&mut Toy::new(), &small, &cfg);
+        assert!(r.answers["q"].orders.iter().all(|o| o.len() == 3));
     }
 }

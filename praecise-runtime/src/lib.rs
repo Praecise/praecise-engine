@@ -134,6 +134,9 @@ pub mod decision_types;
 /// Typed decisions from any instruct model: option scores read in one
 /// forward pass, with order rotation, shared-state batching and a digest.
 pub mod decide;
+/// Calibration of the `decide` probabilities: temperature fit, ECE,
+/// abstain and the option-subset ensemble.
+pub mod decide_calibration;
 
 /// Decision models: typed questions answered in one forward pass. Compiled
 /// only with a bundled backend.
