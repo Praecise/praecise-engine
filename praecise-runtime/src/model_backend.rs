@@ -322,6 +322,30 @@ pub trait ModelBackend: Send + Sized {
         Err(PrefixError::Unsupported)
     }
 
+    /// The tokens of `text` as plain text, with no chat template and no
+    /// start-of-sequence token, or `Ok(None)` (the default) when this backend
+    /// cannot tokenize on its own. The decision readout uses it to find the
+    /// tokens of its option labels.
+    ///
+    /// # Errors
+    /// When the runtime fails to tokenize.
+    fn tokenize_plain(&mut self, _text: &str) -> Result<Option<Vec<i32>>, Self::Error> {
+        Ok(None)
+    }
+
+    /// The raw logits of `tokens` at the position after what sequence `seq`
+    /// holds, in the order of `tokens`, left by the last
+    /// [`prefill`](Self::prefill), [`prefill_suffix`](Self::prefill_suffix) or
+    /// [`decode`](Self::decode); `Ok(None)` (the default) when this backend
+    /// does not expose logits. Nothing is sampled and no state changes.
+    ///
+    /// # Errors
+    /// When `seq` is out of range, holds no logits, or a token is outside the
+    /// vocabulary.
+    fn token_logits(&mut self, _seq: SeqId, _tokens: &[i32]) -> Result<Option<Vec<f32>>, Self::Error> {
+        Ok(None)
+    }
+
     /// Counters since load.
     fn stats(&self) -> BackendStats;
 }

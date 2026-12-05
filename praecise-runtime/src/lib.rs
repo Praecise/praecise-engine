@@ -127,6 +127,14 @@ pub mod speculative;
 #[cfg(feature = "bundled-llama")]
 pub mod rerank;
 
+/// The decision request and answer types and the probability arithmetic, with
+/// no backend.
+pub mod decision_types;
+
+/// Typed decisions from any instruct model: option scores read in one
+/// forward pass, with order rotation, shared-state batching and a digest.
+pub mod decide;
+
 /// Decision models: typed questions answered in one forward pass. Compiled
 /// only with a bundled backend.
 #[cfg(feature = "bundled-llama")]

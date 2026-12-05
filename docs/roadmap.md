@@ -108,3 +108,16 @@ engine-breakthroughs-research (owner handoff folder).
    per stage, bit-exact. Sources: LMCache https://arxiv.org/abs/2510.09665;
    Mooncake https://www.usenix.org/conference/fast25/presentation/qin; SGLang
    RadixAttention https://arxiv.org/abs/2312.07104.
+
+2. **Typed decisions from any instruct model** (`decide`). Built: option logits
+   read at the answer position in one forward pass, softmax with an optional
+   temperature, cyclic option rotation averaged in log space, shared-state
+   prefill through the prefix store, a System One shaped request and response,
+   and a domain-separated decision digest. Tested with a toy backend whose logits
+   are a function of the text (probabilities sum to 1, a planted position bias is
+   removed by a full rotation, shared state prefills once, the digest changes with
+   each input). Not measured: accuracy on a real model against a generate-and-parse
+   baseline, decisions per second batched, order-flip rate before and after
+   rotation, calibration. Not built: the label-prior correction and the rotation
+   stopping rule of the AnyJev report. docs/decide.md. Sources: AnyJev
+   https://arxiv.org/abs/2610.00831; Jev System One https://docs.typesafe.ai.

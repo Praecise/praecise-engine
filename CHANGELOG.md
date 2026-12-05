@@ -4,6 +4,18 @@
 
 ### Added
 
+- Typed decisions from any instruct model (`decide`): a System One shaped
+  request and response (`choice`, `score`, `noul`; `box` refused with a typed
+  error), option logits read in one forward pass at the answer position, softmax
+  with optional temperature, cyclic option rotation averaged in log space (set by
+  `OrderPolicy`), questions about one state sharing one prefill (prefix store or
+  the backend's own save and restore), and a per-answer `decision_digest`
+  (domain-separated SHA-256, attestation conventions). `ModelBackend` gains
+  optional `tokenize_plain` and `token_logits`, implemented for llama.cpp. The
+  request, answer and probability types moved from `decision` to
+  `decision_types`, which has no backend dependency; `decision` re-exports them.
+  Tested with a toy backend only; accuracy and speed on real models not
+  measured. See docs/decide.md.
 - Stage attestation (`attestation`): per-stage record (model digest, layer
   range, input and output tensor hashes, backend, hardware label, determinism
   flag), chain digest across stages, `verify_stage` (exact replay compare with

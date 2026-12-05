@@ -5,7 +5,7 @@ Every `#[ignore]` test in the engine crates, by file. Each needs something the d
 under a named gate job instead. Regenerate with the script in this file's git history; keep it
 in step when a test is added or removed.
 
-161 tests in 57 files.
+162 tests in 58 files.
 
 ## Named jobs
 
@@ -299,3 +299,6 @@ in step when a test is added or removed.
 
 ## `praecise-train/tests/round.rs` (1)
 - `rounds_replay_bitwise_and_resume_from_a_saved_state`: needs PRAECISE_TRAIN_MODEL
+
+## `praecise-runtime/src/llama_backend.rs` (decide)
+- `decide_reads_option_probabilities_from_a_real_model`: needs a small instruct GGUF (`PRAECISE_TEST_DECIDE_MODEL`); run with `--features bundled-llama -- --ignored`
