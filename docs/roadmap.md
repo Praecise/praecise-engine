@@ -1,6 +1,7 @@
 # Roadmap: native expert store
 
-Everything here is **planned, not measured**. Gains quoted are the cited
+Everything above the section "Built, not measured on hardware" is **planned, not
+measured**. Gains quoted are the cited
 authors' own claims on other hardware; none is a Praecise result. The goal is to
 replace the ds4 wrapper step by step with an engine-owned expert store, each
 step measured on the Spark against ds4 on the same file before any speed is
@@ -116,8 +117,9 @@ engine-breakthroughs-research (owner handoff folder).
    and a domain-separated decision digest. Tested with a toy backend whose logits
    are a function of the text (probabilities sum to 1, a planted position bias is
    removed by a full rotation, shared state prefills once, the digest changes with
-   each input). Not measured: accuracy on a real model against a generate-and-parse
-   baseline, decisions per second batched, order-flip rate before and after
-   rotation, calibration. Not built: the label-prior correction and the rotation
+   each input). Measured on Gemma 4 E2B, E4B and 12B (own 152 questions, CPU): accuracy against
+   generate-and-parse, order-flip rate before and after rotation, calibration, cost
+   of rotation and of shared state; see docs/decide.md. Not measured: GPU speed,
+   other model families, the 12B readout-position hypothesis. Not built: the label-prior correction and the rotation
    stopping rule of the AnyJev report. docs/decide.md. Sources: AnyJev
    https://arxiv.org/abs/2610.00831; Jev System One https://docs.typesafe.ai.

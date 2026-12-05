@@ -173,8 +173,8 @@ error:
 ## Where the frontier converged (verified August 2026)
 
 The models this engine has to serve are no longer a zoo of unrelated designs.
-Four labs independently shipped the same primitives, which is what makes an
-acceleration layer tractable at all.
+Four labs independently shipped the same primitives, which is what makes one
+serving engine over many backends tractable at all.
 
 **The common design.** DeepSeek V4, GLM-5.3-Flash, Kimi K3 and qwen4exp all run
 MoE with aux-loss-free (`noaux_tc`) balancing plus shared experts, compressed
