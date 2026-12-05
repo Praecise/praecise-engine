@@ -177,3 +177,22 @@ keeps no checkpoint below the image. Two conversations served together
 answered as each did alone on every model. A build whose trim reports success
 without removing the stale positions fails the same test on its first
 divergent request.
+
+## Persistent prefix store on a real model (measured, 5 Dec 2026)
+
+Hardware: NVIDIA GB10 DGX Spark (20-core Arm, 121 GB unified memory, driver 580.178.04, CUDA 13.0), bundled llama.cpp b88457d, all layers on the GPU, context 24576 per sequence, 2 sequences. Model: Inkling 2 Mini IQ4_NL (ggml-org, 17.6 GB, sha256 `cbdf3fa9...2a81af4`). Example: `praecise-runtime/examples/prefix_measure.rs`; raw numbers in `evals/spark-measure/`.
+
+Result: **the store did not engage on this model.** `save_prefix` fails on Inkling ("a model with recurrent layers and sliding-window attention cannot be exported from a context with a KV stream per sequence", from llama.cpp's sequence-state export). `prefill_cached` treats a failed save as a lost entry, not a failed request, so the run was a correct cold prefill with 0 entries stored and 0 tokens restored. Nothing was saved, so no saving was measured.
+
+What was measured:
+
+| prefix tokens | cold prefill (whole prompt) | `prefill_cached` miss | second call through a reopened store |
+|---|---|---|---|
+| 2000 (prompt 2013) | 1.52 s (1327 tok/s) | 1.73 s | 1.74 s, 0 restored |
+| 20000 (prompt 20013) | 28.79 s (695 tok/s) | 28.96 s | 28.88 s, 0 restored |
+
+The cold figures are the time a restored prefix would replace. The failed save costs about 0.2 s at 2000 tokens and 0.2 s at 20000; the restore path (blob read plus restore) is not measured.
+
+Output equality: against a cold prefill with the same split (prefix block, then the rest) the store path gave bit-identical logits and the same 32 greedy tokens, as it must when nothing is restored. Against a single-call cold prefill the logits differ by up to 1.54 (2000 tokens) and 0.0 (20000 tokens), and the greedy text differs at 2000 tokens: the split of a prefill into batches changes the numerics on this model, independent of the store. A comparison of restored against cold output therefore needs the split-cold control used here.
+
+Not done: the same measurement on a model whose state can be exported (a plain-attention model), and Inkling with a unified KV context (`LlamaContextParams::with_kv_unified`, untested hypothesis for the export error). Qwen4-35B-A3B was not downloaded (the link to Hugging Face gave about 4 MB/s).

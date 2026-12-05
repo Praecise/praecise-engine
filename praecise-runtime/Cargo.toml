@@ -103,3 +103,11 @@ required-features = ["ds4"]
 [[example]]
 name = "decide_eval"
 required-features = ["bundled-llama"]
+
+[[example]]
+name = "prefix_measure"
+required-features = ["bundled-llama"]
+
+[[example]]
+name = "attest_measure"
+required-features = ["bundled-llama"]

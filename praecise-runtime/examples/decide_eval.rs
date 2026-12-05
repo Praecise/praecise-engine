@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run --release -p praecise-runtime --features bundled-llama --example decide_eval -- \
-//!     <model.gguf> evals/decide/decide-eval-v1.json <out.json> [--threads N] [--limit N] [--stride K] [--only-baseline]
+//!     <model.gguf> evals/decide/decide-eval-v1.json <out.json> [--threads N] [--limit N] [--stride K] [--only-baseline] [--gpu]
 //! ```
 //!
 //! For each item (one typed question about one state) it runs `decide::decide` with option
@@ -226,7 +226,7 @@ fn parse_letter(reply: &str, n: usize, order: &[usize]) -> Option<usize> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
-        eprintln!("usage: decide_eval <model.gguf> <eval.json> <out.json> [--threads N] [--limit N] [--stride K] [--only-baseline]");
+        eprintln!("usage: decide_eval <model.gguf> <eval.json> <out.json> [--threads N] [--limit N] [--stride K] [--only-baseline] [--gpu]");
         std::process::exit(2);
     }
     let (model, eval, out_path) = (&args[1], &args[2], &args[3]);
@@ -249,7 +249,7 @@ fn main() {
     let mut spec = ModelSpec::new(model);
     spec.max_sequences = 2;
     spec.context_size = 2048;
-    spec.accelerated = false;
+    spec.accelerated = args.iter().any(|a| a == "--gpu");
     spec.threads = u32::try_from(flag("--threads").unwrap_or(8)).unwrap();
     let needs = LlamaCppBackend::needs(&spec).expect("needs");
     let budget = BackendBudget {

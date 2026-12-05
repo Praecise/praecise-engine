@@ -88,3 +88,16 @@ a placeholder for the Spark.
    in N calls.
 4. Only then a second hardware class, with `Exact` and `Tolerance`, reporting
    the statistics.
+
+## Measured on a real model (5 Dec 2026)
+
+Hardware: NVIDIA GB10 DGX Spark, driver 580.178.04, CUDA 13.0, bundled llama.cpp b88457d, GPU. Model: Inkling 2 Mini IQ4_NL (24 layers, vocabulary 200058). Example: `praecise-runtime/examples/attest_measure.rs`; raw record in `evals/spark-measure/`.
+
+The whole network is one stage (layers 0..23). A step is one stage call: step 0 runs the 213-token prompt at position 0, step k runs the one greedy token chosen after step k-1; the output is the full logit vector of the last token. Record and replay use the same path (rebuild the context from the transcript with one prefill, then run the step's tokens). 25 steps were recorded in 6.5 s.
+
+- Replay with `ComparePolicy::Exact`: **25 of 25 Match**, bit for bit, in the same process on the same GPU; the chain digest of the replayed records equals the recorded one. Replaying every step plus recomputing its record took 12.9 s (the two forwards per step).
+- Tampered records, stage 12: one logit changed by 1 ulp and re-attested: Mismatch under Exact, WithinTolerance under `Tolerance{max_abs 1e-3, max_ulp 4}`. Top logit changed by +0.5 and re-attested: Mismatch under both. Output changed but the original record kept, or the record's output hash edited: Incomparable (ClaimedOutputHashDiffers). Input changed: Incomparable (InputHashDiffers). Replayer with another model digest: Incomparable (ModelDiffers). Untampered control: Match.
+- Chain digest: editing one record, or swapping two records, changes it.
+- Spot check at 250000 ppm (seed 7): stages 4 and 9 of 25 were selected (2 of 25, replayed in 0.5 s), both Match. The tampered stage 12 was not selected, so a 25 percent sample missed that one tamper; at 1000000 ppm all 25 are selected.
+
+Caveats: one process, one machine, one run; a replay on a different GPU, driver or batch split was not tried and would not be expected to match bit for bit. When a step is replayed by rebuilding the context in a different batch split than it was recorded with, logits differ by up to about 0.5 on a small model (seen in a dry run on SmolLM2-135M), so exact replay needs the same execution path. The model digest passed was the verified Hugging Face sha256 of the file, not `model_digest_of_files`.

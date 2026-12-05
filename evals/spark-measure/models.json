@@ -1,0 +1,78 @@
+[
+ {
+  "id": "qwen4-35b-a3b",
+  "min_ram_gb": 0,
+  "active_params_b": 3.0,
+  "total_params_b": 35.0,
+  "is_moe": true,
+  "ds4": false,
+  "quants": [
+   {
+    "quant": "UD-IQ2_XXS",
+    "bytes": 23396782368
+   },
+   {
+    "quant": "UD-Q2_K_XL",
+    "bytes": 27681796384
+   },
+   {
+    "quant": "UD-Q3_K_XL",
+    "bytes": 30881001760
+   },
+   {
+    "quant": "UD-IQ4_XS",
+    "bytes": 32036540704
+   },
+   {
+    "quant": "UD-Q4_K_M",
+    "bytes": 35184587040
+   },
+   {
+    "quant": "UD-Q4_K_XL",
+    "bytes": 36239364384
+   },
+   {
+    "quant": "UD-Q5_K_M",
+    "bytes": 42378167072
+   },
+   {
+    "quant": "UD-Q6_K",
+    "bytes": 50947469600
+   },
+   {
+    "quant": "Q8_0",
+    "bytes": 59993231392
+   },
+   {
+    "quant": "BF16",
+    "bytes": 112810988000
+   }
+  ]
+ },
+ {
+  "id": "inkling-2-mini",
+  "min_ram_gb": 0,
+  "active_params_b": 3.4,
+  "total_params_b": 26.4,
+  "is_moe": true,
+  "ds4": false,
+  "quants": [
+   {
+    "quant": "IQ4_NL",
+    "bytes": 17627940768
+   },
+   {
+    "quant": "NVFP4",
+    "bytes": 17627963488
+   },
+   {
+    "quant": "Q8_0",
+    "bytes": 27820099264
+   },
+   {
+    "quant": "BF16",
+    "bytes": 52226509504
+   }
+  ]
+ }
+]
