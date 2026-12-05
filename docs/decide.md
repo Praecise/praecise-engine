@@ -167,3 +167,18 @@ One test is ignored and needs a small instruct GGUF:
 ## Real GPU model, Spark (5 Dec 2026): not measured
 
 The decide evaluation was attempted on Inkling 2 Mini IQ4_NL on a GB10 Spark with `decide_eval --gpu --stride 4` and stopped at the first question: `decide` shares the state prefix between options with `save_prefix`/`restore_prefix`, and llama.cpp refuses to export the sequence state of this model ("a model with recurrent layers and sliding-window attention cannot be exported from a context with a KV stream per sequence"). The same error stops the prefix store (see `prefix-reuse.md`). No accuracy, flip or timing numbers exist for a GPU model, so the CPU Gemma 4 numbers have no GPU counterpart yet. Next step: export on a unified-KV context, or a model with plain attention.
+
+## Real GPU model, Spark, plain attention (5 Dec 2026)
+
+Hardware: GB10 DGX Spark (driver 580.178.04, CUDA 13.0), llama.cpp b88457d, all layers on the GPU, 8 threads, run under `systemd-run --scope -p MemoryMax=11G`. Ergo (ds4) was running on the same GPU with no connections and 0 percent utilisation before the run; timings may be affected. Model: Qwen3 4B Instruct 2507 Q4_K_M (unsloth, revision `a06e946b`, sha256 equals the Hugging Face lfs oid). Set: `decide_eval --gpu --stride 4`, 38 questions (every fourth group of the 152: 20 choice, 12 yes/no, 6 score), one question per request, temperature 1.0, no store. `decide` works on this model (the state export that stopped Inkling succeeds). Raw data: `evals/spark-measure/decide-qwen3-4b.json`. 38 questions give a standard error of about 5 points; one question is 2.6 points.
+
+| method | acc % | choice (20) | yes/no (12) | score (6) | flip % | ECE | s/decision | decisions/s |
+|---|---|---|---|---|---|---|---|---|
+| fixed_1 | 86.8 | 95.0 | 75.0 | 83.3 | 5.3 | 0.131 | 0.082 | 12.2 |
+| rot_2 | 86.8 | 90.0 | 83.3 | 83.3 | 0.0 | 0.131 | 0.110 | 9.1 |
+| rot_all | 86.8 | 90.0 | 83.3 | 83.3 | 0.0 | 0.131 | 0.184 | 5.4 |
+| generate+parse | 86.8 | - | - | - | 5.3 | - | 0.066 | 15.1 |
+
+Generate-and-parse: greedy, 2.7 generated tokens per decision, 0 unparsed replies. Accuracy is identical for all four methods (33 of 38). Rotation removes the order flips (5.3 to 0.0) and moves one question from choice to yes/no; on the position-sensitive pairs gold-first accuracy is 100 percent with a fixed order and 75 percent with rotation, gold-last 0 percent in all. Nearly every answer is in the top confidence bin (mean confidence 0.9999 against accuracy 0.868), so the model is over-confident, as the Gemma 4 CPU models were. Cost of all rotations: 2.2x the fixed order.
+
+Shared state (15 questions on 5 messages): one request per message against separate requests, fixed order: 20.5 against 11.1 decisions/s (input tokens 1998 to 1254, 930 reused), same argmax everywhere; all rotations 5.8 against 5.2 decisions/s. Against the Gemma 4 CPU numbers (server3, loaded, 8 threads) the GPU is 10 to 30 times faster per decision than E4B (2.81 s fixed order) at comparable accuracy (E4B 92.8 on 152 questions; different model and subset, not a like-for-like comparison).

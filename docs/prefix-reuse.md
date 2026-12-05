@@ -196,3 +196,18 @@ The cold figures are the time a restored prefix would replace. The failed save c
 Output equality: against a cold prefill with the same split (prefix block, then the rest) the store path gave bit-identical logits and the same 32 greedy tokens, as it must when nothing is restored. Against a single-call cold prefill the logits differ by up to 1.54 (2000 tokens) and 0.0 (20000 tokens), and the greedy text differs at 2000 tokens: the split of a prefill into batches changes the numerics on this model, independent of the store. A comparison of restored against cold output therefore needs the split-cold control used here.
 
 Not done: the same measurement on a model whose state can be exported (a plain-attention model), and Inkling with a unified KV context (`LlamaContextParams::with_kv_unified`, untested hypothesis for the export error). Qwen4-35B-A3B was not downloaded (the link to Hugging Face gave about 4 MB/s).
+
+## Persistent prefix store on a plain-attention model (measured, 5 Dec 2026)
+
+Hardware: GB10 DGX Spark as above, bundled llama.cpp b88457d, all layers on the GPU, context 24576, 2 sequences. Model: Qwen3 4B Instruct 2507 Q4_K_M (unsloth, 2.5 GB, revision `a06e946b`, sha256 `3605803b...bc4c67e597` equals the Hugging Face lfs oid). Raw data: `evals/spark-measure/prefix-qwen3-4b.json`. The store engaged: the state export that failed on Inkling works here.
+
+| prefix tokens | blocks saved | tokens restored | cold prefill (whole prompt) | store hit (restore + remaining tokens) | store miss (prefill with save) | store size |
+|---|---|---|---|---|---|---|
+| 2000 (prompt 2012) | 1 (at 1792) | 1792 | 0.24 s (8261 tok/s) | 0.57 s | 0.79 s | 264 MB |
+| 20000 (prompt 20012) | 1 (at 19968) | 19968 | 4.77 s (4194 tok/s) | 6.11 s | 11.86 s | 2.94 GB |
+
+Output equality: restored generation (32 greedy tokens) equals the cold generation at both sizes, and the question asked second gave the same result. Logits after a hit are bit-identical to a cold prefill split at the same point at both sizes. Against the unsplit cold prefill they are bit-identical at 20000 and differ by at most 0.69 at 2000 (generation still identical).
+
+Time: on this model and GPU the restore did not save time. A hit took 2.4x the cold prefill at 2000 tokens and 1.3x at 20000, because the GPU prefills this 4B model at 4000 to 8000 tok/s and the restore path (read of the blob from the store, host-to-device copy) costs more than that. Saving the block costs 0.55 s at 2000 tokens and 7.1 s at 20000 on top of the cold time. The blob was read from the page cache (the files had just been written), so a hit from a cold disk would be slower. The restore pays off only where prefill is slower than the restore: a larger model, a slower backend, or a long prefix on CPU.
+
+Caveats: one run, one text; Ergo (ds4 serving) was running on the same GPU, with no established connections on its port and 0 percent GPU utilisation before the run, so timings may be affected by sharing the memory bus. Inkling with a unified KV context is still untested.
