@@ -3,7 +3,7 @@ name = "praecise-runtime"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Praecise Engine — inference-acceleration runtime: speculative decode (DFlash/MTP), sampling, and the backend-agnostic inference API. Sits on top of a backend (llama.cpp first) that is either bundled or provided by the host."
+description = "Praecise Engine runtime: the ModelBackend trait, typed decisions, speculative decode (DFlash/MTP), sampling, and the backend-agnostic inference API. Sits on top of a backend (llama.cpp first) that is either bundled or provided by the host."
 
 [dependencies]
 # The llama.cpp backend is OPTIONAL. Enable `bundled-llama` for standalone use

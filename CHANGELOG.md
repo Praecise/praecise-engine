@@ -2,6 +2,15 @@
 
 ## Unreleased (tenzro-0.2.2)
 
+### Changed
+
+- Documentation aligned: the README and the harness README describe the engine as
+  a serving engine (backends, memory budget, long context, typed decisions,
+  attestation) and the harness as the agent framework, independent of each other.
+  The ds4 figures give the measured long-prompt rate (prefill 30-40, decode about
+  0.65-1.4 tokens/s, retrieval at 32,768 and 65,536 context) beside the
+  short-prompt 4.29 tokens/s.
+
 ### Added
 
 - Typed decisions from any instruct model (`decide`): a System One shaped

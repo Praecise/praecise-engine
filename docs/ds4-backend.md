@@ -57,7 +57,7 @@ host pass over the CUDA headers.
 
 ```sh
 cargo run --release -p praecise-runtime --features ds4-cuda --example ds4_ask -- \
-    MODEL.gguf --budget-gib 80 [--ctx 8192] [--max-tokens 64] [--prompt TEXT]
+    MODEL.gguf --budget-gib 80 [--ctx 65536] [--max-tokens 64] [--prompt TEXT]
 ```
 
 `ds4_stage_check` runs a layer range against the full model.
@@ -65,7 +65,12 @@ cargo run --release -p praecise-runtime --features ds4-cuda --example ds4_ask --
 ## Measured
 
 On one DGX Spark with the 368 GB Ergo file (cache of 2005 expert pairs), through
-the backend: prefill 4.29 tokens/s, decode 1.30 tokens/s. Standalone ds4 on the
-same file: decode 1.39 tokens/s (0.87 with a cache of 12 pairs). Decode takes
-8.3 ms per layer when all experts are resident. Ergo support is the
+the backend, a short prompt prefilled at 4.29 tokens/s and decoded at 1.30
+tokens/s. Standalone ds4 on the same file: decode 1.39 tokens/s (0.87 with a cache of 12 pairs). Decode takes
+8.3 ms per layer when all experts are resident.
+
+Long prompts (measured on the same machine, 5 Dec 2026): prefill 30-40 tokens/s,
+decode about 0.65-1.4 tokens/s. A planted word was retrieved at 32,768 and
+65,536 tokens of context; Ergo is served at a context of 65,536. The short-prompt
+figure above is dominated by start-up, so use the long-prompt rate for planning. Ergo support is the
 `antirez/ds4` `ergo` branch; ds4's main branch does not mention it.

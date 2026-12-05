@@ -15,9 +15,9 @@ implementation on a small random checkpoint.
 The design notes below were written after serving LTX-2.5 (22B video DiT)
 alongside Praecise Engine-accelerated LLMs on a GB10.
 
-> **Naming.** *Praecise* is the family. **Praecise Engine** is the acceleration
-> layer — it makes a model faster. **praecise-harness** is the agentic
-> framework — it makes an agent work. They sit at different levels and are used
+> **Naming.** *Praecise* is the family. **Praecise Engine** serves
+> models (backends, memory budget, typed decisions, attestation) and speeds them
+> up. **praecise-harness** is the agentic framework: it runs agents. They sit at different levels and are used
 > independently. This document is about Praecise Engine.
 
 ## The problem
