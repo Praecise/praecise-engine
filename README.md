@@ -68,6 +68,34 @@ Speculation is worth 1.5–3.5x on structured text and **nothing** on prose. The
 decision of *whether* to speculate is where the value is; see
 [docs/measured-acceptance.md](docs/measured-acceptance.md).
 
+## What the engine is now
+
+- **Backends behind one trait.** `praecise_runtime::model_backend::ModelBackend`
+  is how the engine drives a linked runtime: load into a granted budget,
+  prefill, decode, sample, and load a layer range as a stage. ds4 and llama.cpp
+  implement it ([docs/model-backend.md](docs/model-backend.md)).
+- **One budget manager.** `praecise_host::BudgetManager` splits the node's
+  memory into resident weights, KV, headroom and expert cache.
+- **A ds4 backend** for mixture-of-experts models streamed from SSD, through
+  `ds4-sys` ([docs/ds4-backend.md](docs/ds4-backend.md)). Measured on one
+  DGX Spark with the 368 GB Ergo file: prefill 4.29 and decode 1.30 tokens/s
+  through the backend (standalone ds4: decode 1.39).
+- **Layer stages** that run a layer range on hidden states, bit-exact against
+  the full model in the measurements so far; not yet registered in a node or
+  run across machines ([docs/stages.md](docs/stages.md)).
+- **Planned, not measured:** a native expert store ([docs/roadmap.md](docs/roadmap.md)).
+
+Feature flags on `praecise-runtime`: `ds4` links ds4 (CPU build); `ds4-cuda`
+adds its CUDA backend and needs `nvcc`; `bundled-llama` builds llama.cpp.
+
+```sh
+cargo build --release -p praecise-runtime --features ds4-cuda
+cargo run --release -p praecise-runtime --features ds4-cuda --example ds4_ask -- \
+    MODEL.gguf --budget-gib 80 --prompt "Hello"
+```
+
+Only one ds4 process runs on a node at a time (it holds a lock file).
+
 ## Selecting a backend
 
 `praecise_runtime::Backend` names the runtimes the engine knows about and
@@ -162,7 +190,9 @@ it: llama.cpp in its own process, and any hosted backend in a **runtime host**.
   by another engine, or a second host for the same model, is refused with
   `Error::Conflict`. A model is never in memory twice.
 - **One memory budget.** Each claim reserves the model's memory from a `Budget`
-  shared by every engine: the application's own ledger, or a `FixedBudget`.
+  shared by every engine: the application's own ledger, or a `BudgetManager`,
+  which also splits a backend's share into weights, KV, expert cache and
+  headroom (`docs/model-backend.md`).
 - **Confined, not trusted.** A runtime host is a child process the application
   starts by re-running its own executable as the confinement launcher (call
   `praecise_host::sandbox::enter_if_requested()` first thing in `main`). It

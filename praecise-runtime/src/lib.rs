@@ -57,6 +57,7 @@ pub mod ngram;
 /// PRAX — **retired**. Draft-block sizing, measured on hardware to have no
 /// effect on throughput (~5% across a 16x range, non-monotonic). Kept for the
 /// negative result; nothing calls it. See the module docs.
+pub mod model_backend;
 pub mod prax;
 /// Prefix reuse across requests: what each kind of model memory can rewind,
 /// where checkpoints go, and whose cache a request may match. Backend-agnostic.
@@ -98,6 +99,10 @@ pub mod batching;
 
 #[cfg(feature = "bundled-llama")]
 pub mod denoise_engine;
+
+/// llama.cpp as a [`model_backend::ModelBackend`]. Compiled only with a bundled backend.
+#[cfg(feature = "bundled-llama")]
+pub mod llama_backend;
 
 /// Loaded model + drafter handles. Compiled only with a bundled backend.
 #[cfg(feature = "bundled-llama")]

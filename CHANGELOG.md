@@ -2,7 +2,24 @@
 
 ## Unreleased (tenzro-0.2.2)
 
+### Documentation
+
+- README describes the backend trait, the budget manager, the ds4 backend and
+  layer stages, with the feature flags. New: docs/ds4-backend.md,
+  docs/stages.md, docs/roadmap.md (the native expert store, planned and not
+  measured).
+
 ### Changed, read before upgrading
+
+- One backend trait, one budget manager (docs/model-backend.md). `ds4::Ds4Core`
+  is replaced by `model_backend::ModelBackend`, which `ds4::Ds4Engine` is now
+  generic over (`Ds4Engine<C: ModelBackend<Error = Ds4Error>>`); `eval` is
+  `decode(&[(seq, token)])`, `sample` takes `SampleParams`, `position` takes a
+  sequence, `capacity` is `capabilities().context_size`. `ds4::Prefill` is
+  `model_backend::Prefill`. `ds4::plan_memory` is removed: ds4 declares
+  `ds4::ds4_needs`, `praecise_host::BudgetManager::grant` splits the node's
+  budget, and `MemoryPlan::from(&BackendBudget)` gives the two ds4 settings
+  with the same numbers. `praecise_host::FixedBudget` is now `BudgetManager`.
 
 - `StopReason` is `#[non_exhaustive]` and gains `Preempted`. A match on it
   outside this crate needs a wildcard arm.
@@ -32,6 +49,11 @@
   then builds no download path, no TLS stack and no ring.
 
 ### Added
+- `model_backend::ModelBackend` (load, prefill, decode, sample, optional stage,
+  stats) with ds4 and llama.cpp (`llama_backend::LlamaCppBackend`) behind it,
+  `model_backend::fake::FakeBackend` for tests, and
+  `praecise_host::BudgetManager::{split, grant}` for the per-backend budget.
+  Nothing measured on hardware.
 - `praecise-onnx`: Chronos-2 reads covariates whose values are known ahead of time (a holiday, a planned event).
   `ForecastModel::forecast_with_known_future(history, covariates, known_future, config)` and `takes_known_future()`;
   a forecaster that does not read them refuses. A known covariate is carried forward at its last known value over

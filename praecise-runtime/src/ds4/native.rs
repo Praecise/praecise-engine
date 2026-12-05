@@ -1,4 +1,4 @@
-//! The linked ds4 library as a [`Ds4Core`].
+//! The linked ds4 library as a [`ModelBackend`].
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
@@ -6,9 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ds4_sys as sys;
 
-use super::engine::{Ds4Core, Ds4Engine, Prefill};
+use super::engine::Ds4Engine;
 pub use super::native_stage::Ds4Stage;
-use super::plan::{DEFAULT_CONTEXT, MemoryPlan};
+use super::plan::{DEFAULT_CONTEXT, MemoryPlan, ds4_needs};
+use super::stage::StageRunner;
+use crate::backend::Backend;
+use crate::model_backend::{
+    BackendBudget, BackendCaps, BackendStats, LayerRange, MemoryNeeds, ModelBackend, ModelSpec, Prefill, SampleParams,
+    SeqId,
+};
 use super::probe::{Layout, probe_file};
 use super::{Ds4Error, Result};
 
@@ -17,7 +23,7 @@ use super::{Ds4Error, Result};
 pub struct OpenOptions {
     /// Context size of the session.
     pub context_size: u32,
-    /// The memory split; see [`super::plan_memory`].
+    /// The memory split, from the budget the node granted ds4.
     pub memory: MemoryPlan,
     /// Run on the CUDA backend (needs the `ds4-cuda` feature); otherwise the
     /// CPU.
@@ -44,6 +50,7 @@ impl OpenOptions {
 pub struct NativeCore {
     engine: *mut sys::ds4_engine,
     session: *mut sys::ds4_session,
+    stats: BackendStats,
 }
 
 // SAFETY: the pointers are owned by this value and used only through `&mut
@@ -74,7 +81,7 @@ static FAILED_OPEN: AtomicBool = AtomicBool::new(false);
 /// open of the process; restart the host.
 pub fn open(path: &Path, options: &OpenOptions) -> Result<Ds4Engine<NativeCore>> {
     let (engine, session) = open_raw(path, options, None)?;
-    Ok(Ds4Engine::new(NativeCore { engine, session }))
+    Ok(Ds4Engine::new(NativeCore { engine, session, stats: BackendStats::default() }))
 }
 
 /// Open the model and its session: all layers, or the stage `range`
@@ -178,7 +185,63 @@ fn message(buf: &[c_char]) -> String {
         .into_owned()
 }
 
-impl Ds4Core for NativeCore {
+fn options_of(spec: &ModelSpec, budget: &BackendBudget) -> OpenOptions {
+    OpenOptions {
+        context_size: spec.context_size,
+        memory: MemoryPlan::from(budget),
+        cuda: spec.accelerated && cfg!(feature = "ds4-cuda"),
+        threads: spec.threads,
+    }
+}
+
+impl NativeCore {
+    fn one_sequence(seq: SeqId) -> Result<()> {
+        if seq == 0 {
+            Ok(())
+        } else {
+            Err(Ds4Error::Engine(format!("ds4 holds one sequence; sequence {seq} does not exist")))
+        }
+    }
+}
+
+impl ModelBackend for NativeCore {
+    type Error = Ds4Error;
+
+    fn kind() -> Backend {
+        Backend::Ds4
+    }
+
+    fn needs(spec: &ModelSpec) -> Result<MemoryNeeds> {
+        let probe = probe_file(&spec.path)?;
+        if probe.layout() != Layout::Ds4 {
+            return Err(Ds4Error::Engine(format!(
+                "{} is not an Ergo file in the ds4 layout",
+                spec.path.display()
+            )));
+        }
+        Ok(ds4_needs(None))
+    }
+
+    fn load(spec: &ModelSpec, budget: &BackendBudget) -> Result<Self> {
+        let (engine, session) = open_raw(&spec.path, &options_of(spec, budget), None)?;
+        Ok(NativeCore { engine, session, stats: BackendStats::default() })
+    }
+
+    fn load_stage(
+        spec: &ModelSpec,
+        budget: &BackendBudget,
+        range: LayerRange,
+    ) -> Result<Option<Box<dyn StageRunner>>> {
+        let stage = Ds4Stage::open_with(&spec.path, range.lo, range.hi, &options_of(spec, budget))?;
+        Ok(Some(Box::new(stage)))
+    }
+
+    fn capabilities(&self) -> BackendCaps {
+        // SAFETY: the session is live.
+        let ctx = unsafe { sys::ds4_session_ctx(self.session) };
+        BackendCaps { max_sequences: 1, context_size: u32::try_from(ctx).unwrap_or(0), stages: true }
+    }
+
     fn encode_chat(&mut self, system: Option<&str>, prompt: &str) -> Result<Vec<i32>> {
         let system = system
             .map(CString::new)
@@ -214,7 +277,9 @@ impl Ds4Core for NativeCore {
         Ok(out)
     }
 
-    fn prefill(&mut self, tokens: &[i32], cancel: &AtomicBool) -> Result<Prefill> {
+    fn prefill(&mut self, seq: SeqId, tokens: &[i32], cancel: &AtomicBool) -> Result<Prefill> {
+        Self::one_sequence(seq)?;
+        let started = std::time::Instant::now();
         let mut v = tokens.to_vec();
         let list = sys::ds4_tokens {
             v: v.as_mut_ptr(),
@@ -236,6 +301,7 @@ impl Ds4Core for NativeCore {
             sys::ds4_session_set_cancel(self.session, None, std::ptr::null_mut());
             rc
         };
+        self.stats.record_prefill(tokens.len(), started.elapsed().as_secs_f64());
         match rc {
             0 => Ok(Prefill::Done),
             sys::DS4_SESSION_SYNC_INTERRUPTED => Ok(Prefill::Cancelled),
@@ -246,15 +312,21 @@ impl Ds4Core for NativeCore {
         }
     }
 
-    fn sample(&mut self, temperature: f32, top_p: f32, min_p: f32, rng: &mut u64) -> i32 {
+    fn sample(&mut self, _seq: SeqId, params: &SampleParams, rng: &mut u64) -> i32 {
         // SAFETY: the session is live; `rng` is a valid slot.
-        unsafe { sys::ds4_session_sample(self.session, temperature, 0, top_p, min_p, rng) }
+        unsafe { sys::ds4_session_sample(self.session, params.temperature, 0, params.top_p, params.min_p, rng) }
     }
 
-    fn eval(&mut self, token: i32) -> Result<()> {
+    fn decode(&mut self, batch: &[(SeqId, i32)]) -> Result<()> {
+        let &[(seq, token)] = batch else {
+            return Err(Ds4Error::Engine(format!("ds4 decodes one sequence at a time, not {}", batch.len())));
+        };
+        Self::one_sequence(seq)?;
+        let started = std::time::Instant::now();
         let mut err = [0 as c_char; 512];
         // SAFETY: the session is live; `err` is a writable buffer.
         let rc = unsafe { sys::ds4_session_eval(self.session, token, err.as_mut_ptr(), err.len()) };
+        self.stats.record_decode(1, started.elapsed().as_secs_f64());
         if rc == 0 {
             Ok(())
         } else {
@@ -285,26 +357,25 @@ impl Ds4Core for NativeCore {
         }
     }
 
-    fn position(&self) -> usize {
+    fn position(&self, _seq: SeqId) -> usize {
         // SAFETY: the session is live.
         usize::try_from(unsafe { sys::ds4_session_pos(self.session) }).unwrap_or(0)
     }
 
-    fn capacity(&self) -> usize {
-        // SAFETY: the session is live.
-        usize::try_from(unsafe { sys::ds4_session_ctx(self.session) }).unwrap_or(0)
+    fn stats(&self) -> BackendStats {
+        self.stats
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ds4::plan::{GIB, plan_memory};
+    use crate::ds4::plan::GIB;
 
     fn options() -> OpenOptions {
         OpenOptions {
             cuda: false,
-            ..OpenOptions::new(plan_memory(80 * GIB, None).unwrap())
+            ..OpenOptions::new(MemoryPlan { gpu_vram_bytes: 80 * GIB, cache_bytes: 36 * GIB + GIB / 2 })
         }
     }
 

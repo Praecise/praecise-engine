@@ -22,7 +22,7 @@ use praecise_host::engine::{self, EngineEnv};
 use praecise_host::generation::{self, Prompt};
 use praecise_runtime::GenerationConfig;
 use praecise_runtime::backend::Backend;
-use praecise_host::{Engines, Error, FixedBudget, Health, HostedModel, sandbox};
+use praecise_host::{Engines, Error, BudgetManager, Health, HostedModel, sandbox};
 use serde_json::{Value, json};
 
 const GIB: u64 = 1 << 30;
@@ -41,7 +41,7 @@ fn main() {
     let dir = std::env::temp_dir().join(format!("praecise-engines-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let t = Fixture::new(&dir);
-    let engines = Engines::new(FixedBudget::new(8 * GIB));
+    let engines = Engines::new(BudgetManager::new(8 * GIB));
     match engines.serve("probe", &t.env_a, &t.model_dir, &dir.join("scratch-probe"), json!({}), 0) {
         Ok(_) => {
             engines.release("probe", "fake-a");
@@ -144,7 +144,7 @@ fn wait_for(model: &Arc<HostedModel>, want: impl Fn(&Health) -> bool) -> Health 
 }
 
 fn two_engines_serve_two_models_at_once(t: &Fixture) {
-    let engines = Engines::new(FixedBudget::new(8 * GIB));
+    let engines = Engines::new(BudgetManager::new(8 * GIB));
     let a = t.serve(&engines, "alpha", &t.env_a).unwrap();
     let b = t.serve(&engines, "beta", &t.env_b).unwrap();
     let handles: Vec<_> = [Arc::clone(&a), Arc::clone(&b)]
@@ -163,7 +163,7 @@ fn two_engines_serve_two_models_at_once(t: &Fixture) {
 }
 
 fn a_model_is_never_loaded_twice(t: &Fixture) {
-    let budget = FixedBudget::new(8 * GIB);
+    let budget = BudgetManager::new(8 * GIB);
     let engines = Engines::new(budget.clone());
     let a = t.serve(&engines, "alpha", &t.env_a).unwrap();
     let first = pid(&a);
@@ -182,7 +182,7 @@ fn a_model_is_never_loaded_twice(t: &Fixture) {
 }
 
 fn an_engine_crash_is_isolated_and_restarted(t: &Fixture) {
-    let engines = Engines::new(FixedBudget::new(8 * GIB));
+    let engines = Engines::new(BudgetManager::new(8 * GIB));
     let a = t.serve(&engines, "alpha", &t.env_a).unwrap();
     let b = t.serve(&engines, "beta", &t.env_b).unwrap();
     let (a_pid, b_pid) = (pid(&a), pid(&b));
@@ -205,7 +205,7 @@ fn an_engine_crash_is_isolated_and_restarted(t: &Fixture) {
 }
 
 fn the_engine_has_no_network(t: &Fixture) {
-    let engines = Engines::new(FixedBudget::new(8 * GIB));
+    let engines = Engines::new(BudgetManager::new(8 * GIB));
     let a = t.serve(&engines, "alpha", &t.env_a).unwrap();
     let text = ask(&a, "net").unwrap().0["text"].as_str().unwrap().to_string();
     assert!(text.starts_with("blocked"), "the engine opened an internet socket: {text}");
@@ -213,7 +213,7 @@ fn the_engine_has_no_network(t: &Fixture) {
 }
 
 fn every_engine_is_metered_the_same_way(t: &Fixture) {
-    let engines = Engines::new(FixedBudget::new(8 * GIB));
+    let engines = Engines::new(BudgetManager::new(8 * GIB));
     let a = t.serve(&engines, "alpha", &t.env_a).unwrap();
     let b = t.serve(&engines, "beta", &t.env_b).unwrap();
     for m in [&a, &b] {
@@ -237,7 +237,7 @@ fn every_engine_is_metered_the_same_way(t: &Fixture) {
 }
 
 fn a_changed_environment_is_never_run(t: &Fixture) {
-    let engines = Engines::new(FixedBudget::new(8 * GIB));
+    let engines = Engines::new(BudgetManager::new(8 * GIB));
     let mut wrong = t.env_a.clone();
     wrong.digest = "0".repeat(64);
     let refused = t.serve(&engines, "alpha", &wrong).unwrap_err();
@@ -253,7 +253,7 @@ fn a_changed_environment_is_never_run(t: &Fixture) {
 }
 
 fn the_budget_covers_hosted_and_in_process_engines(t: &Fixture) {
-    let engines = Engines::new(FixedBudget::new(2 * GIB));
+    let engines = Engines::new(BudgetManager::new(2 * GIB));
     engines.claim("local", LLAMA_CPP, GIB).unwrap().commit();
     let _a = t.serve(&engines, "alpha", &t.env_a).unwrap();
     let refused = t.serve(&engines, "beta", &t.env_b).unwrap_err();
@@ -271,7 +271,7 @@ fn real_transformers(dir: &Path) {
     let root = PathBuf::from(venv);
     engine::install_adapter(&root).unwrap();
     let env = EngineEnv::adapter(Backend::Transformers, &root, &engine::digest(&root).unwrap()).unwrap();
-    let engines = Engines::new(FixedBudget::new(8 * GIB));
+    let engines = Engines::new(BudgetManager::new(8 * GIB));
     let fake = fake_env(dir, "fake-r");
     let tiny = engines
         .serve("tiny", &env, Path::new(&model), &dir.join("scratch-tiny"), json!({"options": {"dtype": "float32"}}), 0)
