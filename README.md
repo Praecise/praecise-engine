@@ -1,11 +1,14 @@
 # Praecise Engine
 
-**A backend-agnostic inference-acceleration layer for large language models.**
+**A serving engine for language models and other model families, over many backends.**
 
-Praecise Engine sits between an application and an inference backend and speeds
-up token generation — through speculative decoding, hardware-aware tuning, and a
-uniform serving surface — without the application needing to know which backend
-is underneath. **llama.cpp is the first supported backend.**
+Praecise Engine sits between an application and an inference backend. It drives
+backends (llama.cpp and ds4 today) through one `ModelBackend` trait under one
+memory budget, runs long-context and very large mixture-of-experts models on
+small hardware, answers typed decisions from any instruct model, and attests
+the stages of a split model. Speculative decoding and hardware-aware tuning
+remain part of it. The application does not need to know which backend is
+underneath. **llama.cpp is the first supported backend; ds4 is the second.**
 
 It is as agnostic about silicon as it is about backends. NVIDIA, AMD, Intel,
 Apple, Qualcomm, Arm, Huawei and the rest are each reached by a route that is
@@ -37,8 +40,8 @@ each and how far each claim has been proved;
    to reach them, and the decode ceiling their memory sets
 ```
 
-Praecise Engine is the acceleration layer — not a model server on its own, and
-not a fork of any single engine. Each backend is an adapter. Optimizations that
+Praecise Engine serves models and speeds them up. It is not a fork of any single
+engine. Each backend is an adapter. Optimizations that
 can be expressed generically live in the engine layer; backend-specific work
 lives in that backend's adapter.
 
@@ -70,6 +73,10 @@ decision of *whether* to speculate is where the value is; see
 
 ## What the engine is now
 
+Praecise Engine and [praecise-harness](https://github.com/Praecise/praecise-harness)
+are separate: the engine serves models, the harness runs agents. Neither needs
+the other.
+
 - **Backends behind one trait.** `praecise_runtime::model_backend::ModelBackend`
   is how the engine drives a linked runtime: load into a granted budget,
   prefill, decode, sample, and load a layer range as a stage. ds4 and llama.cpp
@@ -86,8 +93,11 @@ decision of *whether* to speculate is where the value is; see
   memory into resident weights, KV, headroom and expert cache.
 - **A ds4 backend** for mixture-of-experts models streamed from SSD, through
   `ds4-sys` ([docs/ds4-backend.md](docs/ds4-backend.md)). Measured on one
-  DGX Spark with the 368 GB Ergo file: prefill 4.29 and decode 1.30 tokens/s
-  through the backend (standalone ds4: decode 1.39).
+  DGX Spark with the 368 GB Ergo file: long-prompt prefill 30-40 and decode about
+  0.65-1.4 tokens/s (a short prompt prefills at 4.29 tokens/s, which is
+  start-up cost, not the long-prompt rate); a planted word was retrieved at 32,768
+  and 65,536 tokens of context, served at 65,536. See
+  [docs/ds4-backend.md](docs/ds4-backend.md).
 - **Layer stages** that run a layer range on hidden states, bit-exact against
   the full model in the measurements so far; not yet registered in a node or
   run across machines ([docs/stages.md](docs/stages.md)).
@@ -402,7 +412,7 @@ is only as right as its assumptions, and the only test of those is measurement.
   (every vendor, read from the operating system), which backend drives each,
   what a confined engine needs to reach them, the memory and bandwidth of the
   systems worth planning for, and the `praecise-hw` binary. No dependencies.
-- `praecise-runtime` — the backend-agnostic acceleration runtime and inference API.
+- `praecise-runtime` — the backend-agnostic runtime and inference API.
 - `praecise-host` — runtime hosts and the engine set: confined, supervised
   engines, one per model, within one memory budget; job engines and the
   `praecise-job` binary.
