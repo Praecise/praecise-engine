@@ -1,6 +1,7 @@
 # Roadmap: native expert store
 
-Everything here is **planned, not measured**. Gains quoted are the cited
+Everything above the section "Built, not measured on hardware" is **planned, not
+measured**. Gains quoted are the cited
 authors' own claims on other hardware; none is a Praecise result. The goal is to
 replace the ds4 wrapper step by step with an engine-owned expert store, each
 step measured on the Spark against ds4 on the same file before any speed is

@@ -83,7 +83,7 @@ the other.
   implement it ([docs/model-backend.md](docs/model-backend.md)).
 - **Typed decisions from any instruct model.** `praecise_runtime::decide` answers
   choice, score and yes/no questions about a text in one forward pass, with
-  calibrated option probabilities and no generated text, option-order rotation,
+  option probabilities and no generated text, option-order rotation,
   shared-state prefill and a digest for receipts. Measured on Gemma 4
   E2B, E4B and 12B on our own 152 questions (CPU, shared host; not a published
   benchmark). [docs/decide.md](docs/decide.md).
