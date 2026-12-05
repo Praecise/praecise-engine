@@ -21,6 +21,9 @@
 //! [`result::InferenceResult`], [`result::StopReason`], [`error::Error`] —
 //! compiles and is usable with or without a bundled backend.
 
+/// Stage attestation: hashes of what a stage computed, a chain digest, a replay
+/// verifier and a seeded spot-check sampler. Backend-agnostic.
+pub mod attestation;
 /// Admission and queueing: a two-term cost model (prefill and decode learned
 /// separately), a queue-wait SLO instead of an end-to-end deadline, and a
 /// scheduler that answers with an ETA before it ever refuses. Backend-agnostic.
