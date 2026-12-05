@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased (tenzro-0.2.2)
+## Unreleased
+
+## 0.2.0 - 2026-12-05
 
 ### Changed
 

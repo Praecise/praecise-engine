@@ -1,6 +1,6 @@
 [package]
 name = "praecise-remote"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Praecise Engine remote backend: generation on an inference API outside the machine (Groq, Cerebras, SambaNova or any OpenAI-compatible endpoint), in the runtime's own types. Opt-in twice: by depending on this crate, and by the operator naming each host prompts may be sent to."

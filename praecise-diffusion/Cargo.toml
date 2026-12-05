@@ -1,6 +1,6 @@
 [package]
 name = "praecise-diffusion"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Praecise Engine diffusion family: native flow-matching image, video, audio and 3D generation on the same ggml backend, device and memory budget as the language-model family."

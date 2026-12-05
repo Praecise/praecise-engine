@@ -73,7 +73,7 @@ pub extern "C" fn praecise_abi_version() -> u32 {
 }
 
 /// Return the crate's semantic version as a static NUL-terminated C string
-/// (e.g. `"0.1.0"`). The pointer is valid for the lifetime of the process and
+/// (e.g. `"0.2.0"`). The pointer is valid for the lifetime of the process and
 /// must not be freed.
 ///
 /// # Panics

@@ -1,6 +1,6 @@
 [package]
 name = "praecise-ffi"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Praecise Engine — C ABI surface. A stable extern \"C\" boundary over praecise-runtime's backend-agnostic types (config, result, stop reason, error) for cross-language consumers. cbindgen-ready."

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ace-step"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -796,7 +796,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "cosmos3"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "ds4-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
 ]
@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "flux2"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "flux3-image"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2476,7 +2476,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "ltx2"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3327,7 +3327,7 @@ dependencies = [
 
 [[package]]
 name = "praecise-codec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "matroska-demuxer",
@@ -3343,7 +3343,7 @@ dependencies = [
 
 [[package]]
 name = "praecise-diffusion"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "half",
@@ -3362,18 +3362,18 @@ dependencies = [
 
 [[package]]
 name = "praecise-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "praecise-runtime",
 ]
 
 [[package]]
 name = "praecise-hardware"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "praecise-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "parking_lot 0.13.0",
@@ -3388,7 +3388,7 @@ dependencies = [
 
 [[package]]
 name = "praecise-moe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytemuck",
@@ -3411,7 +3411,7 @@ dependencies = [
 
 [[package]]
 name = "praecise-onnx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "hound",
@@ -3434,7 +3434,7 @@ dependencies = [
 
 [[package]]
 name = "praecise-perception"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "praecise-codec",
  "praecise-hardware",
@@ -3446,7 +3446,7 @@ dependencies = [
 
 [[package]]
 name = "praecise-provenance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "p256",
  "sha2",
@@ -3455,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "praecise-remote"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "praecise-runtime",
  "serde_json",
@@ -3465,7 +3465,7 @@ dependencies = [
 
 [[package]]
 name = "praecise-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chacha20poly1305",
  "ds4-sys",
@@ -3490,7 +3490,7 @@ dependencies = [
 
 [[package]]
 name = "praecise-train"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "llama-cpp-2",
@@ -3659,7 +3659,7 @@ dependencies = [
 
 [[package]]
 name = "qwen-image"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5495,7 +5495,7 @@ dependencies = [
 
 [[package]]
 name = "wan-world"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
