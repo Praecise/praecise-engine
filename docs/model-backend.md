@@ -70,6 +70,7 @@ The backend contract is four optional `ModelBackend` methods, all defaulting to
   tokens it covers. A corrupt blob, other weights or a layout that does not fit
   are `PrefixError::Blob`.
 - `prefill_suffix(seq, tokens, cancel)`: continue after a restore.
+- `tokenize_plain(text)` and `token_logits(seq, tokens)`: plain-text tokens and the raw logits of chosen tokens at the current position, for the decision readout (docs/decide.md). Default: not supported.
 
 `prefill_cached(store, backend, seq, scope, tokens, stable_hint, cancel)` is the
 one entry point. Hit: restore the longest stored prefix, prefill the rest. Miss:

@@ -74,6 +74,11 @@ decision of *whether* to speculate is where the value is; see
   is how the engine drives a linked runtime: load into a granted budget,
   prefill, decode, sample, and load a layer range as a stage. ds4 and llama.cpp
   implement it ([docs/model-backend.md](docs/model-backend.md)).
+- **Typed decisions from any instruct model.** `praecise_runtime::decide` answers
+  choice, score and yes/no questions about a text in one forward pass, with
+  calibrated option probabilities and no generated text, option-order rotation,
+  shared-state prefill and a digest for receipts. Built, not measured on a real
+  model. [docs/decide.md](docs/decide.md).
 - **Measured placement.** `praecise_hardware::probe` measures usable memory, SSD
   and link speed; `praecise_host::fit` says per quant: fits, streams from SSD,
   or does not fit. [docs/hardware-probe.md](docs/hardware-probe.md).

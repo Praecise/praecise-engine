@@ -301,6 +301,30 @@ impl ModelBackend for LlamaCppBackend {
         self.slot(seq).map_or(0, |i| self.positions[i])
     }
 
+    fn tokenize_plain(&mut self, text: &str) -> Result<Option<Vec<i32>>> {
+        let tokens = self
+            .model
+            .str_to_token(text, AddBos::Never)
+            .map_err(|e| Error::Inference(format!("tokenizing option text: {e}")))?;
+        Ok(Some(tokens.into_iter().map(|t| t.0).collect()))
+    }
+
+    fn token_logits(&mut self, seq: SeqId, tokens: &[i32]) -> Result<Option<Vec<f32>>> {
+        let i = self.slot(seq)?;
+        let row = self.logit_row[i].ok_or_else(|| Error::Inference(format!("sequence {seq} holds no logits")))?;
+        let logits = self.ctx.get_logits_ith(row);
+        tokens
+            .iter()
+            .map(|&t| {
+                usize::try_from(t)
+                    .ok()
+                    .and_then(|u| logits.get(u).copied())
+                    .ok_or_else(|| Error::Inference(format!("token {t} is outside the vocabulary")))
+            })
+            .collect::<Result<Vec<f32>>>()
+            .map(Some)
+    }
+
     fn stats(&self) -> BackendStats {
         self.stats
     }
@@ -363,6 +387,43 @@ impl ModelBackend for LlamaCppBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The decision readout on a real instruct model, for the model gate.
+    /// `PRAECISE_TEST_DECIDE_MODEL` is the path of a small instruct GGUF.
+    #[test]
+    #[ignore = "needs a small instruct GGUF: PRAECISE_TEST_DECIDE_MODEL"]
+    fn decide_reads_option_probabilities_from_a_real_model() {
+        use crate::decide::{DecideConfig, DecideRequest, decide};
+        let path = std::env::var("PRAECISE_TEST_DECIDE_MODEL").expect("PRAECISE_TEST_DECIDE_MODEL");
+        let mut spec = ModelSpec::new(&path);
+        spec.max_sequences = 2; // one served, one for staging a saved prefix
+        let needs = LlamaCppBackend::needs(&spec).unwrap();
+        let budget = BackendBudget {
+            resident_bytes: needs.resident_bytes,
+            kv_bytes: needs.kv_bytes,
+            headroom_bytes: needs.headroom_bytes,
+            expert_cache_bytes: 0,
+        };
+        let mut backend = LlamaCppBackend::load(&spec, &budget)
+            .unwrap()
+            .with_prefix_support(ModelFingerprint::of_file(&path).unwrap(), 1);
+        let request = DecideRequest::parse(
+            r#"{"model":"test","state":"Paris is the capital of France and sits on the Seine.",
+                "questions":{
+                  "city":{"type":"choice","instructions":"Which city does the text say is the capital of France?",
+                          "criteria":{"paris":"Paris","rome":"Rome","madrid":"Madrid"}},
+                  "river":{"type":"noul","instructions":"Does the text mention a river?"}}}"#,
+        )
+        .unwrap();
+        let response = decide(&mut backend, &request, &DecideConfig::deterministic(), None).unwrap();
+        let city = &response.answers["city"];
+        let sum: f64 = city.probabilities.values().sum();
+        assert!((sum - 1.0).abs() < 1e-6, "{sum}");
+        assert_eq!(city.choice.as_deref(), Some("paris"));
+        assert!(city.decision_digest.is_some());
+        let again = decide(&mut backend, &request, &DecideConfig::deterministic(), None).unwrap();
+        assert_eq!(again.answers["city"].decision_digest, city.decision_digest, "same inputs, same digest");
+    }
 
     #[test]
     fn needs_read_the_file_size_and_nothing_else() {
