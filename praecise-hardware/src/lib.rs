@@ -13,6 +13,7 @@
 //! - [`silicon`] — the memory and peak bandwidth of the systems worth planning
 //!   for, and the decode ceiling that follows from them.
 //! - [`cpu`] — the vector and matrix extensions of the host CPU.
+//! - [`probe`] — a measured capability record: usable memory, SSD and link speed.
 //!
 //! The crate has no dependencies and performs no vendor calls. Detection is a
 //! pure function of what a [`detect::Probe`] reports, so every rule is tested
@@ -25,6 +26,7 @@
 pub mod confine;
 pub mod cpu;
 pub mod detect;
+pub mod probe;
 pub mod route;
 pub mod silicon;
 pub mod vendor;

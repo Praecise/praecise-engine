@@ -60,8 +60,9 @@ engine-breakthroughs-research (owner handoff folder).
    bit-exact. Sources: LMCache https://arxiv.org/abs/2510.09665; Mooncake
    https://www.usenix.org/conference/fast25/presentation/qin; SGLang
    RadixAttention https://arxiv.org/abs/2312.07104.
-2. **Hardware-aware auto-placement and quant choice.** Research, not measured.
-   Verdict: build now, probe-driven (measure memory, SSD and link, not tables).
+2. **Hardware-aware auto-placement and quant choice.** Built, not measured on
+   target devices (docs/hardware-probe.md). Probe-driven: memory, SSD and link
+   are measured, not read from tables.
    Acceptance: predicted vs measured tokens per second on the Spark and
    server3, no out-of-memory. Sources: llama.cpp auto-fit
    https://github.com/ggml-org/llama.cpp/pull/16653; llmfit
