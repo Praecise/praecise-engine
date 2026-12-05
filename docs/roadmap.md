@@ -47,3 +47,51 @@ Pre-gated MoE, SwapMoE, QTIP/AQLM kernels for now.
 
 Unverified: GPUDirect Storage on GB10, independent 2-bit MoE expert quality
 comparisons.
+
+## Research directions
+
+Research, not measured here: every item below comes from papers and docs, with
+the authors' own numbers; none was run on our hardware. Full notes with links:
+engine-breakthroughs-research (owner handoff folder).
+
+1. **Persistent and shared prefix/KV cache.** Research, not measured. Verdict:
+   build now. Acceptance: same 2000-token prefix twice on the Spark; second
+   prefill faster, output identical; per-stage snapshots keep the stage chain
+   bit-exact. Sources: LMCache https://arxiv.org/abs/2510.09665; Mooncake
+   https://www.usenix.org/conference/fast25/presentation/qin; SGLang
+   RadixAttention https://arxiv.org/abs/2312.07104.
+2. **Hardware-aware auto-placement and quant choice.** Research, not measured.
+   Verdict: build now, probe-driven (measure memory, SSD and link, not tables).
+   Acceptance: predicted vs measured tokens per second on the Spark and
+   server3, no out-of-memory. Sources: llama.cpp auto-fit
+   https://github.com/ggml-org/llama.cpp/pull/16653; llmfit
+   https://docs.rs/crate/llmfit/0.9.7; Petals https://arxiv.org/abs/2312.08361.
+3. **Verifiable inference.** Research, not measured. Verdict: prototype
+   sampled redundant re-execution of single stages plus a weight hash in
+   receipts; skip zkML. Bit-exactness is established only on one machine, not
+   across GPU types. Acceptance: re-run one stage on two machines, compare
+   hashes, inject a one-bit fault and see it caught. Sources: TOPLOC
+   https://arxiv.org/abs/2501.16007; VeriLLM https://arxiv.org/abs/2509.24257;
+   batch invariance
+   https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference.
+4. **Speculative decoding for SSD-offloaded MoE.** Research, not measured.
+   Verdict: prototype after expert-cache counters exist. Unknown whether Ergo
+   has an MTP head. Acceptance: draft length 1-3, accepted tokens per step and
+   experts loaded per committed token, output identical to greedy. Sources:
+   AcceptMoE https://arxiv.org/pdf/2608.02989; verification expert union
+   https://arxiv.org/pdf/2610.34721; DeepSeek-V3 MTP
+   https://arxiv.org/pdf/2412.19437.
+5. **Router-statistics mixed precision for experts.** Research, not measured.
+   Verdict: research only; collect per-expert routing counts now. Acceptance:
+   routing skew over 200 prompts, then perplexity of uniform vs allocated bits
+   on a small MoE at equal size. Sources: HOBBIT
+   https://arxiv.org/abs/2411.01433; MxMoE https://arxiv.org/abs/2505.05799;
+   GEMQ https://arxiv.org/pdf/2605.23078.
+6. **Disaggregated prefill/decode with KV transfer.** Research, not measured.
+   Verdict: research only; with a layer pipeline KV already stays per stage.
+   Chunked pipelined prefill across stages is a separate small prototype.
+   Acceptance: ship a 4K-token KV to server3 and compare with local recompute;
+   2-stage chunked prefill vs sequential. Sources: Prefill-as-a-Service
+   https://arxiv.org/abs/2604.15039; PDD https://arxiv.org/pdf/2609.13161;
+   Dynamo
+   https://docs.nvidia.com/dynamo/knowledge-base/concepts/system-architecture/disaggregated-serving.
