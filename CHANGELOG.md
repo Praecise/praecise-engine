@@ -4,6 +4,14 @@
 
 ### Added
 
+- Stage attestation (`attestation`): per-stage record (model digest, layer
+  range, input and output tensor hashes, backend, hardware label, determinism
+  flag), chain digest across stages, `verify_stage` (exact replay compare with
+  first differing index and max difference; explicit tolerance opt-in that is
+  reported separately from a match; `Incomparable` when determinism is off or
+  the replay is not like for like) and a seeded spot-check sampler. Tested
+  with fakes only; same-GPU and cross-process determinism on real weights not
+  measured. See docs/attestation.md.
 - Hardware probe (`praecise_hardware::probe`): usable memory, memory kind,
   SSD sequential and random read, peer link, as one capability record; and
   `praecise_host::fit`, which says per quant whether a model fits, streams

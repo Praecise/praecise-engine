@@ -61,11 +61,13 @@ engine-breakthroughs-research (owner handoff folder).
    server3, no out-of-memory. Sources: llama.cpp auto-fit
    https://github.com/ggml-org/llama.cpp/pull/16653; llmfit
    https://docs.rs/crate/llmfit/0.9.7; Petals https://arxiv.org/abs/2312.08361.
-3. **Verifiable inference.** Research, not measured. Verdict: prototype
-   sampled redundant re-execution of single stages plus a weight hash in
-   receipts; skip zkML. Bit-exactness is established only on one machine, not
-   across GPU types. Acceptance: re-run one stage on two machines, compare
-   hashes, inject a one-bit fault and see it caught. Sources: TOPLOC
+3. **Verifiable inference.** Prototype built, not measured
+   (docs/attestation.md). Sampled redundant re-execution of single stages with
+   a weight digest in the record, a chain digest, a replay verifier and a
+   seeded sampler, tested on fakes only; zkML skipped. Bit-exactness is
+   established only on one machine, not across GPU types. Acceptance: same-GPU
+   replay over 100 runs, cross-process replay on the Ergo stage chain, then a
+   second machine; inject a one-bit fault and see it caught. Sources: TOPLOC
    https://arxiv.org/abs/2501.16007; VeriLLM https://arxiv.org/abs/2509.24257;
    batch invariance
    https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference.
