@@ -56,3 +56,14 @@ the target device.
 Built and unit tested against described machines (16 GB discrete GPU, 121 GB
 unified, 8 GB Pi-class). Not measured on target devices: the Spark and Pi
 figures in the tests are hand-written, not probed.
+
+## Measured on a Spark (5 Dec 2026)
+
+`probe` and `fit` (example `praecise-host/examples/fit_measure.rs`) were run on an NVIDIA GB10 DGX Spark (memory kind `unified`, 121.7 GiB total, one `nvidia:gpu`, storage tested on the NVMe holding the models: direct I/O sequential read 7.55 GB/s, 4 KiB random 3484 IOPS). Model files come from the Hugging Face file listings at the pinned revisions; `min_ram_gb` was left 0 and active/total parameters are the catalog figures (Inkling 3.4B/26.4B, Qwen4 3B/35B).
+
+| state of the Spark | usable host memory | Inkling IQ4_NL (16.4 GiB) | Qwen4-35B-A3B UD-Q4_K_M (32.8 GiB) |
+|---|---|---|---|
+| Ergo service running | 28.4 GiB | Fits (Q8_0 25.9 GiB also fits, BF16 streams) | StreamsFromSsd, 23.6 GiB expert cache, 2.8 GiB resident |
+| Ergo stopped | 89.4 GiB | Fits (BF16 48.6 GiB also fits) | Fits (Q8_0 55.9 GiB also fits; BF16 105 GiB streams) |
+
+The probe tells the truth about a shared node: the answer for the same model changes with what else is resident. Fit gives a placement class, not a speed. No model was loaded under the Qwen4 file: it was not downloaded.

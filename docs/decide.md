@@ -163,3 +163,7 @@ One test is ignored and needs a small instruct GGUF:
 - AnyJev: <https://arxiv.org/abs/2610.00831>
 - Strands Decider: <https://github.com/strands-labs/strands-decider>
 - Jev System One API: <https://docs.typesafe.ai>
+
+## Real GPU model, Spark (5 Dec 2026): not measured
+
+The decide evaluation was attempted on Inkling 2 Mini IQ4_NL on a GB10 Spark with `decide_eval --gpu --stride 4` and stopped at the first question: `decide` shares the state prefix between options with `save_prefix`/`restore_prefix`, and llama.cpp refuses to export the sequence state of this model ("a model with recurrent layers and sliding-window attention cannot be exported from a context with a KV stream per sequence"). The same error stops the prefix store (see `prefix-reuse.md`). No accuracy, flip or timing numbers exist for a GPU model, so the CPU Gemma 4 numbers have no GPU counterpart yet. Next step: export on a unified-KV context, or a model with plain attention.

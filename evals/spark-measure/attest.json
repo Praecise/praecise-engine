@@ -1,0 +1,83 @@
+{
+  "backend_version": "praecise-engine hf-hub = { version = \"1.0.0\", features = [\"blocking\", \"rustls-tls\"] }\r main 1d7a628 + spark-measure, bundled llama.cpp b88457d, CUDA build",
+  "chain_after_one_record_edited_differs": true,
+  "chain_after_reorder_differs": true,
+  "chain_digest": "effe24589f6bd1f9c1841055d8ba06fff529e046cb91da2a6ab035d91df23a51",
+  "chains_equal": true,
+  "generated_text": "the runtimes. The engine should borrow their techniques and their discipline,\nnot their architecture.\n\n---\n\n## 1",
+  "generated_tokens": 25,
+  "gpu": true,
+  "hardware": "NVIDIA GB10 (sm_121), 20-core Arm, 121 GB unified, driver 580.178.04, CUDA 13.0",
+  "load_seconds": 2.408334096,
+  "model_digest": "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4",
+  "model_file": "/root/model-tests/m/Inkling-2-Mini-IQ4_NL.gguf",
+  "n_layer": 24,
+  "prompt_tokens": 213,
+  "record_seconds": 6.506536681,
+  "replay_all_seconds": 12.939947349,
+  "replay_chain_digest": "effe24589f6bd1f9c1841055d8ba06fff529e046cb91da2a6ab035d91df23a51",
+  "replay_outcomes_exact": {
+    "Match": 25
+  },
+  "spot_check": {
+    "all_selected_at_1e6": 25,
+    "rate_ppm": 250000,
+    "seconds": 0.509878699,
+    "selected": [
+      4,
+      9
+    ],
+    "selected_count": 2,
+    "tampered_stage_selected": false,
+    "verified_match": 2
+  },
+  "steps": 25,
+  "tamper_cases": [
+    {
+      "case": "one logit changed by 1 ulp, record re-attested, Exact",
+      "outcome": "Mismatch(first_diff_index=160987, differing=1, max_abs=1.9073486e-6, max_ulp=1)",
+      "stage": 12
+    },
+    {
+      "case": "same, Tolerance(max_abs 1e-3, max_ulp 4)",
+      "outcome": "WithinTolerance(differing=1, max_abs=1.9073486e-6, max_ulp=1)",
+      "stage": 12
+    },
+    {
+      "case": "top logit +0.5, re-attested, Exact",
+      "outcome": "Mismatch(first_diff_index=160987, differing=1, max_abs=5e-1, max_ulp=262144)",
+      "stage": 12
+    },
+    {
+      "case": "same, Tolerance(max_abs 1e-3, max_ulp 4)",
+      "outcome": "Mismatch(first_diff_index=160987, differing=1, max_abs=5e-1, max_ulp=262144)",
+      "stage": 12
+    },
+    {
+      "case": "output changed, original record kept",
+      "outcome": "Incomparable(ClaimedOutputHashDiffers)",
+      "stage": 12
+    },
+    {
+      "case": "record output_hash edited, output original",
+      "outcome": "Incomparable(ClaimedOutputHashDiffers)",
+      "stage": 12
+    },
+    {
+      "case": "input differs from the recorded input",
+      "outcome": "Incomparable(InputHashDiffers)",
+      "stage": 12
+    },
+    {
+      "case": "replayer model digest differs",
+      "outcome": "Incomparable(ModelDiffers)",
+      "stage": 12
+    },
+    {
+      "case": "untampered control, Exact",
+      "outcome": "Match",
+      "stage": 12
+    }
+  ],
+  "vocab": 200058
+}

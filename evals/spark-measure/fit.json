@@ -1,0 +1,136 @@
+{
+ "fit": [
+  {
+   "fits": [
+    {
+     "backend": "cuda",
+     "outcome": "Fits",
+     "quant": "UD-IQ2_XXS",
+     "reason": "21.8 GiB weights plus KV and headroom fit in usable host memory (89.4 GiB)"
+    },
+    {
+     "backend": "cuda",
+     "outcome": "Fits",
+     "quant": "UD-Q2_K_XL",
+     "reason": "25.8 GiB weights plus KV and headroom fit in usable host memory (89.4 GiB)"
+    },
+    {
+     "backend": "cuda",
+     "outcome": "Fits",
+     "quant": "UD-Q3_K_XL",
+     "reason": "28.8 GiB weights plus KV and headroom fit in usable host memory (89.4 GiB)"
+    },
+    {
+     "backend": "cuda",
+     "outcome": "Fits",
+     "quant": "UD-IQ4_XS",
+     "reason": "29.8 GiB weights plus KV and headroom fit in usable host memory (89.4 GiB)"
+    },
+    {
+     "backend": "cuda",
+     "outcome": "Fits",
+     "quant": "UD-Q4_K_M",
+     "reason": "32.8 GiB weights plus KV and headroom fit in usable host memory (89.4 GiB)"
+    },
+    {
+     "backend": "cuda",
+     "outcome": "Fits",
+     "quant": "UD-Q4_K_XL",
+     "reason": "33.8 GiB weights plus KV and headroom fit in usable host memory (89.4 GiB)"
+    },
+    {
+     "backend": "cuda",
+     "outcome": "Fits",
+     "quant": "UD-Q5_K_M",
+     "reason": "39.5 GiB weights plus KV and headroom fit in usable host memory (89.4 GiB)"
+    },
+    {
+     "backend": "cuda",
+     "outcome": "Fits",
+     "quant": "UD-Q6_K",
+     "reason": "47.4 GiB weights plus KV and headroom fit in usable host memory (89.4 GiB)"
+    },
+    {
+     "backend": "cuda",
+     "outcome": "Fits",
+     "quant": "Q8_0",
+     "reason": "55.9 GiB weights plus KV and headroom fit in usable host memory (89.4 GiB)"
+    },
+    {
+     "backend": "cuda",
+     "outcome": "StreamsFromSsd(84216381440)",
+     "quant": "BF16",
+     "reason": "105.1 GiB does not fit resident in 89.4 GiB; active share 9.0 GiB stays resident, experts stream from SSD (7.55 GB/s read) through a 78.4 GiB cache"
+    }
+   ],
+   "model": "qwen4-35b-a3b"
+  },
+  {
+   "fits": [
+    {
+     "backend": "cuda",
+     "outcome": "Fits",
+     "quant": "IQ4_NL",
+     "reason": "16.4 GiB weights plus KV and headroom fit in usable host memory (89.4 GiB)"
+    },
+    {
+     "backend": "cuda",
+     "outcome": "Fits",
+     "quant": "NVFP4",
+     "reason": "16.4 GiB weights plus KV and headroom fit in usable host memory (89.4 GiB)"
+    },
+    {
+     "backend": "cuda",
+     "outcome": "Fits",
+     "quant": "Q8_0",
+     "reason": "25.9 GiB weights plus KV and headroom fit in usable host memory (89.4 GiB)"
+    },
+    {
+     "backend": "cuda",
+     "outcome": "Fits",
+     "quant": "BF16",
+     "reason": "48.6 GiB weights plus KV and headroom fit in usable host memory (89.4 GiB)"
+    }
+   ],
+   "model": "inkling-2-mini"
+  }
+ ],
+ "probe_json": {
+  "accelerator_bytes": null,
+  "accelerators": [
+   "nvidia:gpu"
+  ],
+  "host_available_bytes": 98181287936,
+  "host_total_bytes": 130661122048,
+  "link": null,
+  "memory_kind": "unified",
+  "probed_at_unix": 1796501876,
+  "reserve_bytes": 2147483648,
+  "storage": {
+   "dir": "/root/model-tests/m",
+   "direct_io": true,
+   "random_read": [
+    {
+     "block_bytes": 4096,
+     "iops": 3484
+    },
+    {
+     "block_bytes": 16384,
+     "iops": 3518
+    },
+    {
+     "block_bytes": 65536,
+     "iops": 3463
+    },
+    {
+     "block_bytes": 262144,
+     "iops": 2938
+    }
+   ],
+   "seq_read_gbs": 7.548,
+   "test_bytes": 1073741824
+  },
+  "usable_host_bytes": 96033804288
+ },
+ "weight_pool_bytes": 96033804288
+}
