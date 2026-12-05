@@ -2,6 +2,13 @@
 
 ## Unreleased (tenzro-0.2.2)
 
+### Documentation
+
+- README describes the backend trait, the budget manager, the ds4 backend and
+  layer stages, with the feature flags. New: docs/ds4-backend.md,
+  docs/stages.md, docs/roadmap.md (the native expert store, planned and not
+  measured).
+
 ### Changed, read before upgrading
 
 - One backend trait, one budget manager (docs/model-backend.md). `ds4::Ds4Core`
