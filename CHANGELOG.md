@@ -2,6 +2,14 @@
 
 ## Unreleased (tenzro-0.2.2)
 
+### Added
+
+- Hardware probe (`praecise_hardware::probe`): usable memory, memory kind,
+  SSD sequential and random read, peer link, as one capability record; and
+  `praecise_host::fit`, which says per quant whether a model fits, streams
+  from SSD or does not fit. Example `probe` prints the record. Built, not
+  measured on target devices. See docs/hardware-probe.md.
+
 ### Documentation
 
 - README describes the backend trait, the budget manager, the ds4 backend and

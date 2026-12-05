@@ -27,6 +27,7 @@
 pub mod budget;
 pub mod engine;
 pub mod engines;
+pub mod fit;
 pub mod generation;
 pub mod host;
 pub mod job;

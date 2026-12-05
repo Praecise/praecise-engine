@@ -74,6 +74,9 @@ decision of *whether* to speculate is where the value is; see
   is how the engine drives a linked runtime: load into a granted budget,
   prefill, decode, sample, and load a layer range as a stage. ds4 and llama.cpp
   implement it ([docs/model-backend.md](docs/model-backend.md)).
+- **Measured placement.** `praecise_hardware::probe` measures usable memory, SSD
+  and link speed; `praecise_host::fit` says per quant: fits, streams from SSD,
+  or does not fit. [docs/hardware-probe.md](docs/hardware-probe.md).
 - **One budget manager.** `praecise_host::BudgetManager` splits the node's
   memory into resident weights, KV, headroom and expert cache.
 - **A ds4 backend** for mixture-of-experts models streamed from SSD, through
