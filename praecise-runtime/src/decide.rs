@@ -604,7 +604,7 @@ fn option_text(q: &Question, o: &DecisionOption) -> String {
 
 /// The user message of one question under one option order. It starts with
 /// the state, so that every question of a request shares that prefix.
-fn user_prompt(state: &str, q: &Question, order: &[usize]) -> String {
+pub fn user_prompt(state: &str, q: &Question, order: &[usize]) -> String {
     let scale = if q.kind == QuestionKind::Score { " (levels run from lowest to highest)" } else { "" };
     let mut s = format!("{state}\n\nQuestion: {}\nOptions{scale}:\n", text_of(&q.instructions));
     for (pos, &i) in order.iter().enumerate() {
