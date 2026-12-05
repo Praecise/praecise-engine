@@ -23,8 +23,10 @@
   optional `tokenize_plain` and `token_logits`, implemented for llama.cpp. The
   request, answer and probability types moved from `decision` to
   `decision_types`, which has no backend dependency; `decision` re-exports them.
-  Tested with a toy backend only; accuracy and speed on real models not
-  measured. See docs/decide.md.
+  Tested with a toy backend, then measured on Gemma 4 E2B, E4B and 12B Q4_K_M
+  on 152 own questions (CPU, shared host): rotation lowers the order-flip rate,
+  all rotations cost 2.5x, shared state 1.6x; 12B on 51 questions only; 31B and
+  26B-A4B not tried. See docs/decide.md.
 - Stage attestation (`attestation`): per-stage record (model digest, layer
   range, input and output tensor hashes, backend, hardware label, determinism
   flag), chain digest across stages, `verify_stage` (exact replay compare with

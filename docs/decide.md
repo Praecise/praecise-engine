@@ -10,10 +10,9 @@ It is a library. A node or harness puts it behind whatever transport it uses.
 
 ## Status
 
-Built and tested with a deterministic toy backend (logits a function of the prompt text). **Nothing
-here has been measured on a real model.** The accuracy of these probabilities on any real model, how
-well they are calibrated, and the throughput are all unmeasured. No vendor figure is repeated here.
-[What to measure](#to-measure-on-the-spark) lists the first measurements.
+Built, tested with a deterministic toy backend, and measured on three real models (below). The
+measurements are on our own 152 hand-written questions (`evals/decide/`), not on a published
+benchmark, and were run on a shared CPU host. No vendor figure is repeated here.
 
 ## What it reuses
 
@@ -108,17 +107,53 @@ those changes the digest; float noise below the rounding does not, unless it str
 boundary. `DecideConfig::deterministic()` requires a weights identity and fails with
 `NoModelDigest` otherwise.
 
-## To measure on the Spark
+## Measured on Gemma 4 (CPU, 5 Dec 2026)
 
-1. Decision accuracy on a small labelled set (a few hundred items across choice, score and noul),
-   against a plain generate-and-parse baseline on the same model and prompts.
-2. Decisions per second with shared-state batching, against the same questions asked one at a time
-   with a cold prefill, and the prefill saved by the shared prefix.
-3. Order-flip rate (the share of questions whose argmax changes under a different option order)
-   with `Fixed` and with `Cyclic` rotations, and accuracy under each.
-4. Calibration of the averaged probabilities (reliability, expected calibration error), and the
-   effect of `temperature`.
-5. Whether one-token letter labels hold for the models in use, and digest stability across runs.
+Set: `evals/decide/decide-eval-v1.json`, 152 questions we wrote (80 choice, 48 yes/no, 24 score).
+Models: Gemma 4 E2B, E4B and 12B instruct, Q4_K_M GGUF (sha256 equal to the Hugging Face file id).
+Host: server3, CPU only, 8 threads, shared with other work (load average about 15), so times are
+pessimistic and noisy; compare ratios within one model, not absolute speeds. Each question is one
+request, temperature 1.0, context 2048. E2B and E4B ran all 152 questions. 12B ran 51 (every third
+group of five questions on one message), because a full run was estimated at over 10 hours here;
+51 questions give a standard error of about 4 points near 90 percent, so its numbers are loose.
+
+Accuracy (percent) of the option readout with one fixed order (`fixed_1`), two rotations (`rot_2`),
+every rotation (`rot_all`), and generate-and-parse (same prompt, greedy, up to 16 tokens, first
+capital letter is the answer):
+
+| model | fixed_1 | rot_2 | rot_all | generate+parse |
+|---|---|---|---|---|
+| E2B (152) | 86.8 | 82.9 | 83.6 | 87.5 |
+| E4B (152) | 92.8 | 92.8 | 94.1 | 92.8 |
+| 12B (51) | 90.2 | 94.1 | 96.1 | 96.1 |
+
+- Readout against generate-and-parse: on E2B and E4B the fixed-order readout is within one question
+  or equal, with one forward pass and no generated tokens. On 12B it is lower (90.2 against 96.1).
+- Order flip rate (share of questions whose argmax changes when the option list is reversed),
+  fixed order to all rotations: E2B 13.2 to 3.9, E4B 6.6 to 2.0, 12B 11.8 to 0.0. Rotation lowers
+  flips on every model. Its effect on accuracy is not uniform: E2B fell (yes/no 81.2 to 70.8),
+  E4B and 12B rose. On 152 questions the E2B and E4B differences are 1 to 6 questions.
+- Calibration (ECE, 10 bins), fixed order to all rotations: E2B 0.109 to 0.136 (worse), E4B 0.060
+  to 0.041, 12B 0.085 to 0.032. Nearly all answers sit in the top bin (confidence above 0.9),
+  where `rot_all` accuracy is 0.89 (E2B), 0.97 (E4B), 0.98 (12B) against mean confidence of 0.99
+  or more: all three are over-confident there.
+- Cost: all rotations cost about 2.5x per decision (E2B 0.87 to 2.18 s, E4B 2.81 to 6.97 s, 12B
+  13.05 to 30.04 s), because every pass prefills its own prompt; only the system line and the state
+  are shared inside a question.
+- Shared state: asking the five questions on one message as one request, against five separate
+  requests, with one pass per question, was about 1.6x faster (E2B 1.11 to 1.78 decisions/s, E4B
+  0.34 to 0.54, 12B 0.08 to 0.13; input tokens 9624 to 5880 on E2B and E4B). With all rotations the
+  gain is 4 to 8 percent, because the rotated passes dominate. The argmax was identical either way.
+- 12B readout position (hypothesis, untested): 12B replies begin with an empty thought channel
+  before the letter, which E2B and E4B did not produce. The readout takes the letter logits at the
+  first reply position, which on 12B is where the model opens that channel, not where it writes
+  the letter. That would explain the gap to generate-and-parse and why rotation closes it. We have
+  not tested it; the follow-up is to append the closed empty channel to the prompt and read after it.
+- Not tried: Gemma 4 31B and 26B-A4B. Not measured: GPU speed, other model families, other
+  question sets, the effect of `temperature`, digest stability across runs.
+
+Reproduce with `praecise-runtime/examples/decide_eval.rs`; the set and its notes are in
+`evals/decide/`.
 
 One test is ignored and needs a small instruct GGUF:
 `PRAECISE_TEST_DECIDE_MODEL=<path> cargo test -p praecise-runtime --features bundled-llama --release decide_reads_option -- --ignored`.

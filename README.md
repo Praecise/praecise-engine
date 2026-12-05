@@ -84,8 +84,9 @@ the other.
 - **Typed decisions from any instruct model.** `praecise_runtime::decide` answers
   choice, score and yes/no questions about a text in one forward pass, with
   calibrated option probabilities and no generated text, option-order rotation,
-  shared-state prefill and a digest for receipts. Built, not measured on a real
-  model. [docs/decide.md](docs/decide.md).
+  shared-state prefill and a digest for receipts. Measured on Gemma 4
+  E2B, E4B and 12B on our own 152 questions (CPU, shared host; not a published
+  benchmark). [docs/decide.md](docs/decide.md).
 - **Measured placement.** `praecise_hardware::probe` measures usable memory, SSD
   and link speed; `praecise_host::fit` says per quant: fits, streams from SSD,
   or does not fit. [docs/hardware-probe.md](docs/hardware-probe.md).
@@ -96,8 +97,10 @@ the other.
   DGX Spark with the 368 GB Ergo file: long-prompt prefill 30-40 and decode about
   0.65-1.4 tokens/s (a short prompt prefills at 4.29 tokens/s, which is
   start-up cost, not the long-prompt rate); a planted word was retrieved at 32,768
-  and 65,536 tokens of context, served at 65,536. See
-  [docs/ds4-backend.md](docs/ds4-backend.md).
+  and 65,536 tokens of context, served at 65,536. Decode near 1 token/s is
+  expected to be set by streaming a 368 GB model from SSD on about 128 GB of
+  memory (not isolated by a measurement); the native expert store is the planned
+  attempt to raise that ceiling. See [docs/ds4-backend.md](docs/ds4-backend.md).
 - **Layer stages** that run a layer range on hidden states, bit-exact against
   the full model in the measurements so far; not yet registered in a node or
   run across machines ([docs/stages.md](docs/stages.md)).

@@ -72,5 +72,12 @@ tokens/s. Standalone ds4 on the same file: decode 1.39 tokens/s (0.87 with a cac
 Long prompts (measured on the same machine, 5 Dec 2026): prefill 30-40 tokens/s,
 decode about 0.65-1.4 tokens/s. A planted word was retrieved at 32,768 and
 65,536 tokens of context; Ergo is served at a context of 65,536. The short-prompt
-figure above is dominated by start-up, so use the long-prompt rate for planning. Ergo support is the
+figure above is dominated by start-up, so use the long-prompt rate for planning. Why decode is about 1 token/s: the Ergo file is 368 GB and the machine has about 128 GB of
+memory, so most experts are read from SSD for every token. Decode speed is therefore set by
+SSD streaming, not by compute. This is the expected cause, not a measurement that isolates it
+(we have not, for example, run the same model with all experts resident). The planned attempt to
+raise that ceiling is the engine-owned native expert store ([roadmap.md](roadmap.md)); it is
+not built and its gain is not measured.
+
+Ergo support is the
 `antirez/ds4` `ergo` branch; ds4's main branch does not mention it.
