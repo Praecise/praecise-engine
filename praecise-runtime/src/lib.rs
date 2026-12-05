@@ -62,6 +62,9 @@ pub mod prax;
 /// Prefix reuse across requests: what each kind of model memory can rewind,
 /// where checkpoints go, and whose cache a request may match. Backend-agnostic.
 pub mod prefix_cache;
+/// A persistent prefix store: backend state for prompt prefixes kept on disk,
+/// found by longest prefix, bounded by a budget.
+pub mod prefix_store;
 /// Layer-pipeline serving: one model's blocks split across machines on a LAN.
 pub mod pipeline;
 pub mod prompt;

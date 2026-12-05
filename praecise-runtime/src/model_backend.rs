@@ -181,6 +181,24 @@ pub enum Prefill {
     Cancelled,
 }
 
+/// Why a prefix could not be saved, restored or continued.
+#[derive(Debug, thiserror::Error)]
+pub enum PrefixError<E: std::error::Error + 'static> {
+    /// The backend cannot save or restore state (or was not set up to).
+    #[error("this backend cannot save or restore a prefix")]
+    Unsupported,
+    /// The backend's own failure.
+    #[error("backend: {0}")]
+    Backend(E),
+    /// A blob that is corrupt, from other weights, or not one this backend can
+    /// apply to its sequence.
+    #[error("prefix blob refused: {0}")]
+    Blob(String),
+    /// The prefix store could not write a file.
+    #[error("prefix store: {0}")]
+    Store(#[from] std::io::Error),
+}
+
 /// A linked inference runtime holding one model, driven by the engine.
 ///
 /// A backend holds up to [`BackendCaps::max_sequences`] sequences, numbered
@@ -258,6 +276,52 @@ pub trait ModelBackend: Send + Sized {
     /// Tokens in sequence `seq` now.
     fn position(&self, seq: SeqId) -> usize;
 
+    /// The SHA-256 identity of the loaded weights, or `None` when the backend
+    /// does not know it. A prefix is stored and found under this digest, so a
+    /// backend that returns `None` is never served from the prefix store.
+    fn model_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// The state of sequence `seq`, which holds exactly `tokens`, as an
+    /// encoded [`crate::kv_migration::KvBlob`] that
+    /// [`restore_prefix`](Self::restore_prefix) of the same model takes back.
+    /// The payload is the runtime's own format; nothing here defines one.
+    ///
+    /// # Errors
+    /// [`PrefixError::Unsupported`] (the default), or the runtime's failure.
+    fn save_prefix(&mut self, _seq: SeqId, _tokens: &[i32]) -> Result<Vec<u8>, PrefixError<Self::Error>> {
+        Err(PrefixError::Unsupported)
+    }
+
+    /// Replace sequence `seq` with the state in `blob`; returns the tokens it
+    /// covers. The sequence then holds those tokens and has no logits: feed the
+    /// rest of the prompt with [`prefill_suffix`](Self::prefill_suffix) before
+    /// sampling. A blob that fails its digest, names other weights or does not
+    /// fit this sequence is refused with [`PrefixError::Blob`].
+    ///
+    /// # Errors
+    /// [`PrefixError::Unsupported`] (the default), [`PrefixError::Blob`], or the
+    /// runtime's failure.
+    fn restore_prefix(&mut self, _seq: SeqId, _blob: &[u8]) -> Result<Vec<i32>, PrefixError<Self::Error>> {
+        Err(PrefixError::Unsupported)
+    }
+
+    /// Append `tokens` to what sequence `seq` already holds (after a
+    /// [`prefill`](Self::prefill) or [`restore_prefix`](Self::restore_prefix))
+    /// and leave the logits of the last one.
+    ///
+    /// # Errors
+    /// [`PrefixError::Unsupported`] (the default), or the runtime's failure.
+    fn prefill_suffix(
+        &mut self,
+        _seq: SeqId,
+        _tokens: &[i32],
+        _cancel: &AtomicBool,
+    ) -> Result<Prefill, PrefixError<Self::Error>> {
+        Err(PrefixError::Unsupported)
+    }
+
     /// Counters since load.
     fn stats(&self) -> BackendStats;
 }
@@ -266,10 +330,13 @@ pub trait ModelBackend: Send + Sized {
 pub mod fake {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use sha2::{Digest, Sha256};
+
     use super::{
-        BackendBudget, BackendCaps, BackendStats, LayerRange, MemoryNeeds, ModelBackend, ModelSpec, Prefill, SampleParams,
-        SeqId,
+        BackendBudget, BackendCaps, BackendStats, LayerRange, MemoryNeeds, ModelBackend, ModelSpec, Prefill, PrefixError,
+        SampleParams, SeqId,
     };
+    use crate::kv_migration::{KvBlob, ModelFingerprint};
     use crate::backend::Backend;
     use crate::ds4::stage::{FakeStage, StageRunner};
 
@@ -304,7 +371,15 @@ pub mod fake {
         budget: BackendBudget,
         positions: Vec<usize>,
         last: Vec<i32>,
+        /// A fold of every token a sequence holds: the fake's whole state, so
+        /// that two sequences continue alike only if they hold the same tokens.
+        state: Vec<u64>,
+        digest: Option<[u8; 32]>,
         stats: BackendStats,
+    }
+
+    const fn fold(state: u64, token: i32) -> u64 {
+        (state ^ (token as u32 as u64)).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(13) ^ 0x9E37_79B9_7F4A_7C15
     }
 
     impl FakeBackend {
@@ -317,6 +392,27 @@ pub mod fake {
         fn slot(&self, seq: SeqId) -> Result<usize, FakeError> {
             let i = seq as usize;
             if i < self.positions.len() { Ok(i) } else { Err(FakeError::Sequence(seq)) }
+        }
+
+        /// Use `digest` as the identity of these weights.
+        #[must_use]
+        pub fn with_model_digest(mut self, digest: [u8; 32]) -> Self {
+            self.digest = Some(digest);
+            self
+        }
+
+        /// Forget the weights' identity: the prefix store then bypasses this
+        /// backend.
+        #[must_use]
+        pub fn without_prefix_support(mut self) -> Self {
+            self.digest = None;
+            self
+        }
+
+        /// The fold of every token sequence `seq` holds (0 for a bad sequence).
+        #[must_use]
+        pub fn state_digest(&self, seq: SeqId) -> u64 {
+            self.slot(seq).map_or(0, |i| self.state[i])
         }
 
         /// The token the model puts after `token`.
@@ -356,6 +452,8 @@ pub mod fake {
                 budget: *budget,
                 positions: vec![0; n],
                 last: vec![1; n],
+                state: vec![0; n],
+                digest: Some(Sha256::digest(spec.path.to_string_lossy().as_bytes()).into()),
                 stats: BackendStats::default(),
             })
         }
@@ -388,6 +486,7 @@ pub mod fake {
             }
             self.positions[i] = tokens.len();
             self.last[i] = tokens.last().copied().unwrap_or(1);
+            self.state[i] = tokens.iter().fold(0, |s, &t| fold(s, t));
             self.stats.record_prefill(tokens.len(), 0.0);
             Ok(Prefill::Done)
         }
@@ -408,6 +507,7 @@ pub mod fake {
                 let i = seq as usize;
                 self.positions[i] += 1;
                 self.last[i] = token;
+                self.state[i] = fold(self.state[i], token);
             }
             self.stats.record_decode(batch.len(), 0.0);
             Ok(())
@@ -432,6 +532,50 @@ pub mod fake {
 
         fn stats(&self) -> BackendStats {
             self.stats
+        }
+
+        fn model_digest(&self) -> Option<[u8; 32]> {
+            self.digest
+        }
+
+        fn save_prefix(&mut self, seq: SeqId, tokens: &[i32]) -> Result<Vec<u8>, PrefixError<FakeError>> {
+            let (i, digest) = (self.slot(seq).map_err(PrefixError::Backend)?, self.digest.ok_or(PrefixError::Unsupported)?);
+            if self.positions[i] != tokens.len() {
+                return Err(PrefixError::Blob(format!("sequence holds {} tokens, asked to save {}", self.positions[i], tokens.len())));
+            }
+            let blob = KvBlob {
+                model: ModelFingerprint(digest),
+                prev_digest: [0; 32],
+                base_pos: 0,
+                tokens: tokens.to_vec(),
+                payload: self.state[i].to_le_bytes().to_vec(),
+            };
+            Ok(blob.encode())
+        }
+
+        fn restore_prefix(&mut self, seq: SeqId, blob: &[u8]) -> Result<Vec<i32>, PrefixError<FakeError>> {
+            let (i, digest) = (self.slot(seq).map_err(PrefixError::Backend)?, self.digest.ok_or(PrefixError::Unsupported)?);
+            let b = KvBlob::decode(blob).map_err(|e| PrefixError::Blob(e.to_string()))?;
+            if b.model != ModelFingerprint(digest) {
+                return Err(PrefixError::Blob("blob is from other weights".into()));
+            }
+            let state = <[u8; 8]>::try_from(b.payload.as_slice()).map_err(|_| PrefixError::Blob("bad payload".into()))?;
+            self.positions[i] = b.tokens.len();
+            self.last[i] = b.tokens.last().copied().unwrap_or(1);
+            self.state[i] = u64::from_le_bytes(state);
+            Ok(b.tokens)
+        }
+
+        fn prefill_suffix(&mut self, seq: SeqId, tokens: &[i32], cancel: &AtomicBool) -> Result<Prefill, PrefixError<FakeError>> {
+            let i = self.slot(seq).map_err(PrefixError::Backend)?;
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(Prefill::Cancelled);
+            }
+            self.positions[i] += tokens.len();
+            self.last[i] = tokens.last().copied().unwrap_or(self.last[i]);
+            self.state[i] = tokens.iter().fold(self.state[i], |s, &t| fold(s, t));
+            self.stats.record_prefill(tokens.len(), 0.0);
+            Ok(Prefill::Done)
         }
     }
 }
