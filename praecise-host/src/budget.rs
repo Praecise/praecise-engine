@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use praecise_runtime::model_backend::{BackendBudget, MemoryNeeds};
+use praecise_runtime::prefix_store::PrefixBudget;
 
 use crate::engines::Budget;
 use crate::{Error, Result};
@@ -28,6 +29,9 @@ use crate::{Error, Result};
 /// Expert caches are whole MiB: ds4 takes the cache as a size and rounds it
 /// itself.
 const CACHE_GRANULE: u64 = 1 << 20;
+
+/// The ledger id under which the prefix store's staging memory is reserved.
+pub const PREFIX_CACHE_ID: &str = "prefix-cache";
 
 /// The memory ledger of one node: reserved per model, split per backend.
 #[derive(Debug)]
@@ -95,6 +99,26 @@ impl BudgetManager {
         let budget = Self::split(model_id, offered, needs)?;
         r.insert(model_id.to_string(), budget.total_bytes());
         Ok(budget)
+    }
+
+    /// The budget of the prefix store (`praecise_runtime::prefix_store`): the
+    /// disk it may fill, `disk_bytes`, and the memory one restore needs,
+    /// `staging_bytes`. The staging memory is reserved on the node under
+    /// [`PREFIX_CACHE_ID`] like a model's share; entries larger than it are not
+    /// stored, since they could not be read back. Asking again replaces the
+    /// earlier reservation; [`Budget::give_back`] with the same id releases it.
+    ///
+    /// # Errors
+    /// [`Error::OverBudget`] when `staging_bytes` is more than the node has free.
+    pub fn prefix_budget(&self, disk_bytes: u64, staging_bytes: u64) -> Result<PrefixBudget> {
+        let mut r = self.reserved.lock();
+        let others: u64 = r.iter().filter(|(k, _)| k.as_str() != PREFIX_CACHE_ID).map(|(_, v)| *v).sum();
+        let free = self.total.saturating_sub(others);
+        if staging_bytes > free {
+            return Err(Error::OverBudget { model_id: PREFIX_CACHE_ID.to_string(), needed: staging_bytes, free });
+        }
+        r.insert(PREFIX_CACHE_ID.to_string(), staging_bytes);
+        Ok(PrefixBudget { disk_bytes, max_entry_bytes: staging_bytes.min(disk_bytes) })
     }
 
     /// Bytes reserved by `model_id`.
@@ -257,5 +281,23 @@ mod tests {
         assert_eq!(backend.budget(), b);
         let short = BackendBudget { resident_bytes: b.resident_bytes - 1, ..b };
         assert!(FakeBackend::load(&spec, &short).is_err());
+    }
+
+    #[test]
+    fn the_prefix_store_reserves_its_staging_memory_on_the_node() {
+        let m = BudgetManager::new(10 * GIB);
+        let b = m.prefix_budget(50 * GIB, 2 * GIB).unwrap();
+        assert_eq!((b.disk_bytes, b.max_entry_bytes), (50 * GIB, 2 * GIB));
+        assert_eq!(m.reserved_by(PREFIX_CACHE_ID), 2 * GIB);
+        assert_eq!(m.free(), 8 * GIB);
+        // a model sees only what is left; asking again replaces the reservation
+        assert_eq!(m.prefix_budget(GIB, GIB).unwrap().max_entry_bytes, GIB);
+        assert_eq!(m.free(), 9 * GIB);
+        assert!(m.prefix_budget(GIB, 11 * GIB).is_err());
+        assert_eq!(m.reserved_by(PREFIX_CACHE_ID), GIB, "a refused ask changes nothing");
+        // staging is clamped by the disk cap
+        assert_eq!(m.prefix_budget(GIB / 2, GIB).unwrap().max_entry_bytes, GIB / 2);
+        m.give_back(PREFIX_CACHE_ID);
+        assert_eq!(m.free(), 10 * GIB);
     }
 }

@@ -121,6 +121,19 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn ds4_session_pos(s: *mut ds4_session) -> c_int;
     pub fn ds4_session_ctx(s: *mut ds4_session) -> c_int;
+    /// Tokens the session's checkpoint holds; owned by the session.
+    pub fn ds4_session_tokens(s: *mut ds4_session) -> *const ds4_tokens;
+    pub fn ds4_session_invalidate(s: *mut ds4_session);
+    /// Write the session state to `fp` (a C `FILE *`).
+    pub fn ds4_session_save_payload(s: *mut ds4_session, fp: *mut c_void, err: *mut c_char, errlen: usize) -> c_int;
+    /// Read `payload_bytes` of session state from `fp` (a C `FILE *`).
+    pub fn ds4_session_load_payload(
+        s: *mut ds4_session,
+        fp: *mut c_void,
+        payload_bytes: u64,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
 
     pub fn ds4_encode_chat_prompt(
         e: *mut ds4_engine,

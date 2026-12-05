@@ -11,9 +11,10 @@ pub use super::native_stage::Ds4Stage;
 use super::plan::{DEFAULT_CONTEXT, MemoryPlan, ds4_needs};
 use super::stage::StageRunner;
 use crate::backend::Backend;
+use crate::kv_migration::{KvBlob, ModelFingerprint};
 use crate::model_backend::{
-    BackendBudget, BackendCaps, BackendStats, LayerRange, MemoryNeeds, ModelBackend, ModelSpec, Prefill, SampleParams,
-    SeqId,
+    BackendBudget, BackendCaps, BackendStats, LayerRange, MemoryNeeds, ModelBackend, ModelSpec, Prefill, PrefixError,
+    SampleParams, SeqId,
 };
 use super::probe::{Layout, probe_file};
 use super::{Ds4Error, Result};
@@ -51,6 +52,9 @@ pub struct NativeCore {
     engine: *mut sys::ds4_engine,
     session: *mut sys::ds4_session,
     stats: BackendStats,
+    /// Identity of the weights, for the prefix store; see
+    /// [`NativeCore::with_model_fingerprint`].
+    fingerprint: Option<ModelFingerprint>,
 }
 
 // SAFETY: the pointers are owned by this value and used only through `&mut
@@ -81,7 +85,7 @@ static FAILED_OPEN: AtomicBool = AtomicBool::new(false);
 /// open of the process; restart the host.
 pub fn open(path: &Path, options: &OpenOptions) -> Result<Ds4Engine<NativeCore>> {
     let (engine, session) = open_raw(path, options, None)?;
-    Ok(Ds4Engine::new(NativeCore { engine, session, stats: BackendStats::default() }))
+    Ok(Ds4Engine::new(NativeCore { engine, session, stats: BackendStats::default(), fingerprint: None }))
 }
 
 /// Open the model and its session: all layers, or the stage `range`
@@ -161,6 +165,80 @@ pub(super) fn open_raw(
     Ok((engine, session))
 }
 
+impl NativeCore {
+    /// Give the weights' identity (the digest the host fetched them by, or
+    /// [`ModelFingerprint::of_file`]) so the prefix store can save and restore
+    /// this session; without it both are unsupported.
+    #[must_use]
+    pub fn with_model_fingerprint(mut self, model: ModelFingerprint) -> Self {
+        self.fingerprint = Some(model);
+        self
+    }
+
+    /// The tokens the session's checkpoint holds.
+    fn held_tokens(&self) -> Vec<i32> {
+        // SAFETY: the session is live; the list it returns is its own and is
+        // copied before any other call.
+        unsafe {
+            let t = sys::ds4_session_tokens(self.session);
+            if t.is_null() || (*t).v.is_null() {
+                return Vec::new();
+            }
+            std::slice::from_raw_parts((*t).v, usize::try_from((*t).len).unwrap_or(0)).to_vec()
+        }
+    }
+
+    /// ds4's own session payload, through an anonymous file.
+    fn payload_out(&mut self) -> std::result::Result<Vec<u8>, String> {
+        let mut err = [0 as c_char; 512];
+        // SAFETY: `fp` is a fresh anonymous file closed before return; the
+        // session is live; `buf` is sized to what was written.
+        unsafe {
+            let fp = libc::tmpfile();
+            if fp.is_null() {
+                return Err("no temporary file for the session payload".into());
+            }
+            let rc = sys::ds4_session_save_payload(self.session, fp.cast(), err.as_mut_ptr(), err.len());
+            let len = if rc == 0 && libc::fflush(fp) == 0 { libc::ftell(fp) } else { -1 };
+            let mut buf = vec![0u8; usize::try_from(len).unwrap_or(0)];
+            let ok = len >= 0 && {
+                libc::rewind(fp);
+                libc::fread(buf.as_mut_ptr().cast(), 1, buf.len(), fp) == buf.len()
+            };
+            libc::fclose(fp);
+            if rc != 0 || !ok {
+                return Err(format!("saving the session payload: {}", message(&err)));
+            }
+            Ok(buf)
+        }
+    }
+
+    /// Load ds4's session payload from `payload`.
+    fn payload_in(&mut self, payload: &[u8]) -> std::result::Result<(), String> {
+        let mut err = [0 as c_char; 512];
+        // SAFETY: as `payload_out`; the file holds exactly `payload`.
+        unsafe {
+            let fp = libc::tmpfile();
+            if fp.is_null() {
+                return Err("no temporary file for the session payload".into());
+            }
+            let wrote = libc::fwrite(payload.as_ptr().cast(), 1, payload.len(), fp) == payload.len();
+            libc::rewind(fp);
+            let rc = if wrote {
+                sys::ds4_session_load_payload(self.session, fp.cast(), payload.len() as u64, err.as_mut_ptr(), err.len())
+            } else {
+                1
+            };
+            libc::fclose(fp);
+            if rc != 0 {
+                sys::ds4_session_invalidate(self.session);
+                return Err(format!("loading the session payload: {}", message(&err)));
+            }
+            Ok(())
+        }
+    }
+}
+
 impl Drop for NativeCore {
     fn drop(&mut self) {
         // SAFETY: both were created by `open` and are freed once, session
@@ -224,7 +302,7 @@ impl ModelBackend for NativeCore {
 
     fn load(spec: &ModelSpec, budget: &BackendBudget) -> Result<Self> {
         let (engine, session) = open_raw(&spec.path, &options_of(spec, budget), None)?;
-        Ok(NativeCore { engine, session, stats: BackendStats::default() })
+        Ok(NativeCore { engine, session, stats: BackendStats::default(), fingerprint: None })
     }
 
     fn load_stage(
@@ -360,6 +438,52 @@ impl ModelBackend for NativeCore {
     fn position(&self, _seq: SeqId) -> usize {
         // SAFETY: the session is live.
         usize::try_from(unsafe { sys::ds4_session_pos(self.session) }).unwrap_or(0)
+    }
+
+    fn model_digest(&self) -> Option<[u8; 32]> {
+        self.fingerprint.map(|m| m.0)
+    }
+
+    /// Wraps ds4's own session payload (`ds4_session_save_payload`) in the
+    /// KV blob; the payload is ds4's format and is not interpreted here.
+    fn save_prefix(&mut self, seq: SeqId, tokens: &[i32]) -> std::result::Result<Vec<u8>, PrefixError<Ds4Error>> {
+        Self::one_sequence(seq).map_err(PrefixError::Backend)?;
+        let model = self.fingerprint.ok_or(PrefixError::Unsupported)?;
+        if self.held_tokens() != tokens {
+            return Err(PrefixError::Blob("the session does not hold exactly the tokens to save".into()));
+        }
+        let payload = self.payload_out().map_err(|e| PrefixError::Backend(Ds4Error::Engine(e)))?;
+        Ok(KvBlob { model, prev_digest: [0; 32], base_pos: 0, tokens: tokens.to_vec(), payload }.encode())
+    }
+
+    fn restore_prefix(&mut self, seq: SeqId, blob: &[u8]) -> std::result::Result<Vec<i32>, PrefixError<Ds4Error>> {
+        Self::one_sequence(seq).map_err(PrefixError::Backend)?;
+        let model = self.fingerprint.ok_or(PrefixError::Unsupported)?;
+        let b = KvBlob::decode(blob).map_err(|e| PrefixError::Blob(e.to_string()))?;
+        if b.model != model {
+            return Err(PrefixError::Blob("blob is from other weights".into()));
+        }
+        self.payload_in(&b.payload).map_err(PrefixError::Blob)?;
+        if self.held_tokens() != b.tokens {
+            // ds4 restored a different history than the blob names
+            // SAFETY: the session is live.
+            unsafe { sys::ds4_session_invalidate(self.session) };
+            return Err(PrefixError::Blob("the restored session holds other tokens than the blob names".into()));
+        }
+        Ok(b.tokens)
+    }
+
+    fn prefill_suffix(
+        &mut self,
+        seq: SeqId,
+        tokens: &[i32],
+        cancel: &AtomicBool,
+    ) -> std::result::Result<Prefill, PrefixError<Ds4Error>> {
+        // ds4's sync takes the whole prompt and reuses the common prefix
+        // with the checkpoint, so only the new tokens are prefilled.
+        let mut whole = self.held_tokens();
+        whole.extend_from_slice(tokens);
+        self.prefill(seq, &whole, cancel).map_err(PrefixError::Backend)
     }
 
     fn stats(&self) -> BackendStats {

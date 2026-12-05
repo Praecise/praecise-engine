@@ -54,12 +54,6 @@ Research, not measured here: every item below comes from papers and docs, with
 the authors' own numbers; none was run on our hardware. Full notes with links:
 engine-breakthroughs-research (owner handoff folder).
 
-1. **Persistent and shared prefix/KV cache.** Research, not measured. Verdict:
-   build now. Acceptance: same 2000-token prefix twice on the Spark; second
-   prefill faster, output identical; per-stage snapshots keep the stage chain
-   bit-exact. Sources: LMCache https://arxiv.org/abs/2510.09665; Mooncake
-   https://www.usenix.org/conference/fast25/presentation/qin; SGLang
-   RadixAttention https://arxiv.org/abs/2312.07104.
 2. **Hardware-aware auto-placement and quant choice.** Built, not measured on
    target devices (docs/hardware-probe.md). Probe-driven: memory, SSD and link
    are measured, not read from tables.
@@ -96,3 +90,19 @@ engine-breakthroughs-research (owner handoff folder).
    https://arxiv.org/abs/2604.15039; PDD https://arxiv.org/pdf/2609.13161;
    Dynamo
    https://docs.nvidia.com/dynamo/knowledge-base/concepts/system-architecture/disaggregated-serving.
+
+## Built, not measured on hardware
+
+1. **Persistent and shared prefix/KV cache.** Built: the prefix store
+   (docs/model-backend.md, "The prefix store"), exposed through optional
+   `ModelBackend` methods, with a llama.cpp adapter over the KV-transfer blob,
+   a ds4 adapter over ds4's session payload, and a budget from `BudgetManager`. Tested with a deterministic fake backend
+   (restored prefix continues identically to a cold run; a corrupted blob or
+   another model digest is a miss). Not measured: hit rate and prefill time
+   saved on a real model; neither adapter has run against real weights. To measure on the Spark: the same 2000-token prefix twice with
+   two different questions, second-run prefill time against cold, outputs
+   identical; llama.cpp restore on a model with recurrent or per-stream KV;
+   disk use and eviction under a real cap; then the stage chain, one snapshot
+   per stage, bit-exact. Sources: LMCache https://arxiv.org/abs/2510.09665;
+   Mooncake https://www.usenix.org/conference/fast25/presentation/qin; SGLang
+   RadixAttention https://arxiv.org/abs/2312.07104.

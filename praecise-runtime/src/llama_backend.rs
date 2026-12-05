@@ -25,8 +25,10 @@ use llama_cpp_2::token::LlamaToken;
 
 use crate::backend::Backend;
 use crate::error::{Error, Result};
+use crate::kv_migration::{ModelFingerprint, SequenceExport, SequenceImport};
 use crate::model_backend::{
-    BackendBudget, BackendCaps, BackendStats, MemoryNeeds, ModelBackend, ModelSpec, Prefill, SampleParams, SeqId,
+    BackendBudget, BackendCaps, BackendStats, MemoryNeeds, ModelBackend, ModelSpec, Prefill, PrefixError, SampleParams,
+    SeqId,
 };
 use crate::prompt::render_chatml_prompt;
 use crate::result::ChatMessage;
@@ -52,6 +54,9 @@ pub struct LlamaCppBackend {
     /// Row of the last decode that holds each sequence's logits.
     logit_row: Vec<Option<i32>>,
     stats: BackendStats,
+    /// Set by [`Self::with_prefix_support`]: the weights' identity and the
+    /// sequence id kept free for staging a save or restore.
+    prefix: Option<(ModelFingerprint, i32)>,
 }
 
 // SAFETY: the context is owned by this value and used only through `&mut
@@ -119,7 +124,55 @@ impl LlamaCppBackend {
             positions: vec![0; seqs as usize],
             logit_row: vec![None; seqs as usize],
             stats: BackendStats::default(),
+            prefix: None,
         })
+    }
+
+    /// Let the prefix store save and restore sequences of this backend.
+    ///
+    /// `model` is the identity of the weights (the digest the host fetched
+    /// them by, or [`ModelFingerprint::of_file`]); `scratch` is a sequence id
+    /// of the context that [`ModelBackend::save_prefix`] and
+    /// [`ModelBackend::restore_prefix`] stage through. It must be below the
+    /// context's sequence count and never be served as a sequence, so load
+    /// with `max_sequences` one above the sequences served. Without this call
+    /// both return [`PrefixError::Unsupported`].
+    #[must_use]
+    pub fn with_prefix_support(mut self, model: ModelFingerprint, scratch: u32) -> Self {
+        self.prefix = i32::try_from(scratch).ok().map(|s| (model, s));
+        self
+    }
+
+    /// Decode `tokens` onto sequence `seq` after the positions it holds, and
+    /// leave the logits of the last token.
+    fn prefill_from(&mut self, i: usize, seq: SeqId, tokens: &[i32], cancel: &AtomicBool) -> Result<Prefill> {
+        let started = Instant::now();
+        self.logit_row.iter_mut().for_each(|r| *r = None);
+        let seq_id = i32::try_from(seq).map_err(batch_err)?;
+        let base = self.positions[i];
+        let mut done = 0;
+        while done < tokens.len() {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(Prefill::Cancelled);
+            }
+            let chunk = &tokens[done..tokens.len().min(done + self.n_batch)];
+            self.batch.clear();
+            for (j, t) in chunk.iter().enumerate() {
+                let last = done + j + 1 == tokens.len();
+                let pos = i32::try_from(base + done + j).map_err(batch_err)?;
+                self.batch.add(LlamaToken(*t), pos, &[seq_id], last).map_err(batch_err)?;
+            }
+            self.ctx
+                .decode(&mut self.batch)
+                .map_err(|e| Error::Inference(format!("prefill decode failed: {e}")))?;
+            done += chunk.len();
+            self.positions[i] = base + done;
+            if done == tokens.len() {
+                self.logit_row[i] = Some(self.batch.n_tokens() - 1);
+            }
+        }
+        self.stats.record_prefill(tokens.len(), started.elapsed().as_secs_f64());
+        Ok(Prefill::Done)
     }
 
     fn slot(&self, seq: SeqId) -> Result<usize> {
@@ -177,36 +230,12 @@ impl ModelBackend for LlamaCppBackend {
 
     fn prefill(&mut self, seq: SeqId, tokens: &[i32], cancel: &AtomicBool) -> Result<Prefill> {
         let i = self.slot(seq)?;
-        let started = Instant::now();
         self.logit_row.iter_mut().for_each(|r| *r = None);
         self.ctx
             .clear_kv_cache_seq(Some(seq), None, None)
             .map_err(|e| Error::Inference(format!("clearing sequence {seq}: {e}")))?;
         self.positions[i] = 0;
-        let seq_id = i32::try_from(seq).map_err(batch_err)?;
-        let mut done = 0;
-        while done < tokens.len() {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(Prefill::Cancelled);
-            }
-            let chunk = &tokens[done..tokens.len().min(done + self.n_batch)];
-            self.batch.clear();
-            for (j, t) in chunk.iter().enumerate() {
-                let last = done + j + 1 == tokens.len();
-                let pos = i32::try_from(done + j).map_err(batch_err)?;
-                self.batch.add(LlamaToken(*t), pos, &[seq_id], last).map_err(batch_err)?;
-            }
-            self.ctx
-                .decode(&mut self.batch)
-                .map_err(|e| Error::Inference(format!("prefill decode failed: {e}")))?;
-            done += chunk.len();
-            self.positions[i] = done;
-            if done == tokens.len() {
-                self.logit_row[i] = Some(self.batch.n_tokens() - 1);
-            }
-        }
-        self.stats.record_prefill(tokens.len(), started.elapsed().as_secs_f64());
-        Ok(Prefill::Done)
+        self.prefill_from(i, seq, tokens, cancel)
     }
 
     fn decode(&mut self, batch: &[(SeqId, i32)]) -> Result<()> {
@@ -274,6 +303,60 @@ impl ModelBackend for LlamaCppBackend {
 
     fn stats(&self) -> BackendStats {
         self.stats
+    }
+
+    fn model_digest(&self) -> Option<[u8; 32]> {
+        self.prefix.map(|(m, _)| m.0)
+    }
+
+    fn save_prefix(&mut self, seq: SeqId, tokens: &[i32]) -> std::result::Result<Vec<u8>, PrefixError<Error>> {
+        let (model, scratch) = self.prefix.ok_or(PrefixError::Unsupported)?;
+        let i = self.slot(seq).map_err(PrefixError::Backend)?;
+        let seq_id = i32::try_from(seq).map_err(|e| PrefixError::Blob(e.to_string()))?;
+        if self.positions[i] != tokens.len() || seq_id == scratch {
+            return Err(PrefixError::Blob(format!(
+                "sequence {seq} does not hold exactly the {} tokens to save",
+                tokens.len()
+            )));
+        }
+        let ids: Vec<LlamaToken> = tokens.iter().map(|t| LlamaToken(*t)).collect();
+        // wraps the KV-transfer blob of kv_migration; the payload is llama.cpp's own sequence state
+        SequenceExport::new(model, seq_id, scratch).export(&mut self.ctx, &ids).map_err(PrefixError::Backend)
+    }
+
+    fn restore_prefix(&mut self, seq: SeqId, blob: &[u8]) -> std::result::Result<Vec<i32>, PrefixError<Error>> {
+        let (model, scratch) = self.prefix.ok_or(PrefixError::Unsupported)?;
+        let i = self.slot(seq).map_err(PrefixError::Backend)?;
+        let seq_id = i32::try_from(seq).map_err(|e| PrefixError::Blob(e.to_string()))?;
+        if seq_id == scratch {
+            return Err(PrefixError::Blob(format!("sequence {seq} is the staging sequence")));
+        }
+        self.logit_row[i] = None;
+        self.positions[i] = 0;
+        self.ctx
+            .clear_kv_cache_seq(Some(seq), None, None)
+            .map_err(|e| PrefixError::Backend(Error::Inference(format!("clearing sequence {seq}: {e}"))))?;
+        match SequenceImport::new(model, seq_id, scratch).apply(&mut self.ctx, blob) {
+            Ok(b) => {
+                self.positions[i] = b.tokens.len();
+                Ok(b.tokens)
+            }
+            Err(e @ (Error::KvBlob(_) | Error::ModelMismatch { .. } | Error::KvSequence(_))) => {
+                let _ = self.ctx.clear_kv_cache_seq(Some(seq), None, None);
+                Err(PrefixError::Blob(e.to_string()))
+            }
+            Err(e) => Err(PrefixError::Backend(e)),
+        }
+    }
+
+    fn prefill_suffix(
+        &mut self,
+        seq: SeqId,
+        tokens: &[i32],
+        cancel: &AtomicBool,
+    ) -> std::result::Result<Prefill, PrefixError<Error>> {
+        let i = self.slot(seq).map_err(PrefixError::Backend)?;
+        self.prefill_from(i, seq, tokens, cancel).map_err(PrefixError::Backend)
     }
 }
 

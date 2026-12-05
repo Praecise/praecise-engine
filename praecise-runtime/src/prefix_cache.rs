@@ -127,6 +127,11 @@ fn splitmix64(mut x: u64) -> u64 {
 pub struct Namespace([u8; 32]);
 
 impl Namespace {
+    /// The namespace's 32 bytes, for keys that must not collide across scopes.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// The namespace for a request's cache salt. `None` is the shared
     /// namespace, for callers that set no isolation key.
     pub fn of(salt: Option<&str>) -> Self {

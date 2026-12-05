@@ -9,6 +9,17 @@
   `praecise_host::fit`, which says per quant whether a model fits, streams
   from SSD or does not fit. Example `probe` prints the record. Built, not
   measured on target devices. See docs/hardware-probe.md.
+- Persistent prefix store (`prefix_store`): backend state for prompt prefixes
+  kept on disk, keyed by model digest, backend, scope and token-prefix hash at
+  block boundaries, longest-prefix lookup, LRU eviction under a disk cap.
+  `ModelBackend` gains optional `model_digest`, `save_prefix`, `restore_prefix`
+  and `prefill_suffix` (default: unsupported); `LlamaCppBackend::
+  with_prefix_support` implements them over the KV-transfer blob and
+  `NativeCore::with_model_fingerprint` over ds4's session payload (new
+  `ds4-sys` bindings for it).
+  `BudgetManager::prefix_budget` reserves the store's staging memory. Entries
+  are scoped by the caller's `Namespace`. Tested without weights; not measured
+  on hardware. docs/model-backend.md.
 
 ### Documentation
 
