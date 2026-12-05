@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- praecise-train: `grpo_raises_a_verifiable_reward` rewarded a token the seeded test policy
+  almost never samples (about 0.4%), so most groups scored 0, had zero advantages and no
+  gradient, and the reward could not rise in 30 steps. It now rewards a token the starting
+  policy emits with moderate probability.
+
 ## 0.2.0 - 2026-12-05
 
 ### Changed
