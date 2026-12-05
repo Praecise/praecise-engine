@@ -211,3 +211,28 @@ Output equality: restored generation (32 greedy tokens) equals the cold generati
 Time: on this model and GPU the restore did not save time. A hit took 2.4x the cold prefill at 2000 tokens and 1.3x at 20000, because the GPU prefills this 4B model at 4000 to 8000 tok/s and the restore path (read of the blob from the store, host-to-device copy) costs more than that. Saving the block costs 0.55 s at 2000 tokens and 7.1 s at 20000 on top of the cold time. The blob was read from the page cache (the files had just been written), so a hit from a cold disk would be slower. The restore pays off only where prefill is slower than the restore: a larger model, a slower backend, or a long prefix on CPU.
 
 Caveats: one run, one text; Ergo (ds4 serving) was running on the same GPU, with no established connections on its port and 0 percent GPU utilisation before the run, so timings may be affected by sharing the memory bus. Inkling with a unified KV context is still untested.
+
+## Restore or recompute: the cost model
+
+Restoring a stored prefix is not always faster than prefilling it again. The measurement above shows it: on the 4B model a hit took longer than a cold prefill. `PrefixStore::lookup` therefore asks a policy (`RestorePolicy`: `Always`, `Never`, `CostModel`; default `CostModel`) before it reads a blob.
+
+`restore_decision(state_bytes, prefix_tokens, rates)` is a pure function:
+
+```
+load_time      = state_bytes / restore_bytes_per_s
+recompute_time = prefix_tokens / prefill_tokens_per_s
+restore  iff  load_time < recompute_time * safety_margin
+```
+
+Rates are set with `PrefixStore::with_rates`. Without rates, or with rates that are zero, negative or not finite, the model has nothing to go on and the hit is restored. A skipped hit stays in the store and is counted by `skipped_by_policy`.
+
+Which bandwidth to feed it: the end-to-end restore rate (read, decode, import into the context), measured with a real restore. The raw storage read rate from the hardware probe (7.55 GB/s on the Spark) is an upper bound and overstates it. In the 5 Dec 2026 run a 2.94 GB state restored in about 6.1 s, roughly 0.48 GB/s end to end. Fed the probe's 7.55 GB/s the model would pick Restore for that case and be wrong; a unit test pins this.
+
+Cases the unit tests check (numbers measured on 5 Dec 2026, GB10 Spark, Qwen3 4B Q4_K_M, 20000-token prefix):
+
+| case | state | prefill | load | recompute | decision |
+|---|---|---|---|---|---|
+| 4B, measured | 2.94 GB | 4194 tok/s (cold 4.77 s) | about 6.1 s | 4.76 s | Recompute (matches the measured hit of 6.11 s) |
+| Ergo-like, assumed | about 1 GB (assumed) | 4 tok/s | about 2.1 s | 5000 s | Restore |
+
+The Ergo-like row is arithmetic on an assumed state size and a prefill rate quoted from earlier notes, not a measurement. Whether restore pays off at Ergo scale is unmeasured, as is the restore throughput on that machine. The literature points the same way (CacheBlend reports restore losing on a fast small model and winning on a slow or long one); those are the source's own figures and were not reproduced here.

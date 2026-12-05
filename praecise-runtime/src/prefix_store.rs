@@ -84,6 +84,62 @@ pub struct PrefixBudget {
     pub max_entry_bytes: u64,
 }
 
+/// Whether to restore a stored prefix or prefill it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreDecision {
+    /// Read the stored state back.
+    Restore,
+    /// Prefill the tokens again; the read would cost more.
+    Recompute,
+}
+
+/// Measured rates the cost model needs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RestoreRates {
+    /// Bytes per second a restore moves end to end (read, decode, import into
+    /// the context). Measure it with a real restore. The raw storage read
+    /// rate of the hardware probe is an upper bound and overstates it: on the
+    /// Spark the probe read 7.55 GB/s while a 2.94 GB restore took about 6.1 s.
+    pub restore_bytes_per_s: f64,
+    /// Prompt tokens per second this model prefills at (measured or configured).
+    pub prefill_tokens_per_s: f64,
+    /// Restore only when its time is below recompute time times this. Below 1.0
+    /// demands a clear win.
+    pub safety_margin: f64,
+}
+
+/// What [`PrefixStore::lookup`] does with a stored prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum RestorePolicy {
+    /// Always restore a hit.
+    Always,
+    /// Never restore; the store only records.
+    Never,
+    /// Restore when [`restore_decision`] says so. Without rates (see
+    /// [`PrefixStore::with_rates`]) a hit is restored, since nothing says
+    /// otherwise.
+    #[default]
+    CostModel,
+}
+
+/// Pure cost model: restore only if the load time is below the recompute time
+/// times `rates.safety_margin`. Unusable rates (zero, negative or not finite)
+/// give [`RestoreDecision::Restore`], the behaviour without a model.
+#[must_use]
+pub fn restore_decision(state_bytes: u64, prefix_tokens: usize, rates: &RestoreRates) -> RestoreDecision {
+    let ok = |x: f64| x.is_finite() && x > 0.0;
+    if !ok(rates.restore_bytes_per_s) || !ok(rates.prefill_tokens_per_s) || !ok(rates.safety_margin) {
+        return RestoreDecision::Restore;
+    }
+    let load = state_bytes as f64 / rates.restore_bytes_per_s;
+    let recompute = prefix_tokens as f64 / rates.prefill_tokens_per_s;
+    if load < recompute * rates.safety_margin {
+        RestoreDecision::Restore
+    } else {
+        RestoreDecision::Recompute
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Entry {
     bytes: u64,
@@ -99,6 +155,9 @@ pub struct PrefixStore {
     index: HashMap<[u8; 32], Entry>,
     used: u64,
     clock: u64,
+    policy: RestorePolicy,
+    rates: Option<RestoreRates>,
+    skipped: u64,
 }
 
 impl PrefixStore {
@@ -122,7 +181,7 @@ impl PrefixStore {
             found.push((meta.modified().ok(), key, meta.len()));
         }
         found.sort_by_key(|f| f.0);
-        let mut store = Self { dir, budget, block: DEFAULT_BLOCK_TOKENS, index: HashMap::new(), used: 0, clock: 0 };
+        let mut store = Self { dir, budget, block: DEFAULT_BLOCK_TOKENS, index: HashMap::new(), used: 0, clock: 0, policy: RestorePolicy::default(), rates: None, skipped: 0 };
         for (_, key, bytes) in found {
             store.clock += 1;
             store.index.insert(key, Entry { bytes, tick: store.clock });
@@ -130,6 +189,37 @@ impl PrefixStore {
         }
         store.evict_to(store.budget.disk_bytes);
         Ok(store)
+    }
+
+    /// Set the restore policy (default [`RestorePolicy::CostModel`]).
+    #[must_use]
+    pub const fn with_policy(mut self, policy: RestorePolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Set the measured rates the cost model uses.
+    #[must_use]
+    pub const fn with_rates(mut self, rates: RestoreRates) -> Self {
+        self.rates = Some(rates);
+        self
+    }
+
+    /// Hits that [`lookup`](Self::lookup) left unrestored because the policy
+    /// chose to recompute.
+    #[must_use]
+    pub const fn skipped_by_policy(&self) -> u64 {
+        self.skipped
+    }
+
+    fn wants_restore(&self, bytes: u64, tokens: usize) -> bool {
+        match self.policy {
+            RestorePolicy::Always => true,
+            RestorePolicy::Never => false,
+            RestorePolicy::CostModel => {
+                self.rates.is_none_or(|r| restore_decision(bytes, tokens, &r) == RestoreDecision::Restore)
+            }
+        }
     }
 
     /// Hash prefixes in blocks of `tokens` (at least 1). Entries written with
@@ -246,10 +336,13 @@ impl PrefixStore {
     }
 
     /// The longest stored prefix of `tokens` that passes every check in the
-    /// module docs: its length and its blob.
+    /// module docs and that the [`RestorePolicy`] wants restored: its length
+    /// and its blob. A prefix the policy skips is kept in the store.
     pub fn lookup(&mut self, model: &[u8; 32], backend: &str, scope: &Namespace, tokens: &[i32]) -> Option<(usize, Vec<u8>)> {
         for (n, key) in self.prefix_keys(model, backend, scope, tokens).into_iter().rev() {
-            if !self.contains(&key) {
+            let Some(entry) = self.index.get(&key) else { continue };
+            if !self.wants_restore(entry.bytes, n) {
+                self.skipped += 1;
                 continue;
             }
             let Some(bytes) = self.get(&key) else { continue };
@@ -665,5 +758,67 @@ mod tests {
         assert_eq!(keys.iter().map(|k| k.0).collect::<Vec<_>>(), vec![8]);
         assert!(st.prefix_keys(&[1; 32], "llama.cpp", &scope, &[1, 2, 3]).is_empty());
         let _ = std::fs::remove_dir_all(st.dir());
+    }
+
+    #[test]
+    fn cost_model_matches_the_measured_cases_of_5_dec_2026() {
+        // Measured on 5 Dec 2026, GB10 Spark, Qwen3 4B Q4_K_M: 20000 tokens
+        // cold 4.77 s (4194 tok/s); a hit took 6.11 s for a 2.94 GB state, so
+        // the end-to-end restore moved about 0.48 GB/s.
+        let spark4b = RestoreRates { restore_bytes_per_s: 0.48e9, prefill_tokens_per_s: 4194.0, safety_margin: 1.0 };
+        assert_eq!(restore_decision(2_940_000_000, 19_968, &spark4b), RestoreDecision::Recompute);
+        // The raw probe rate (7.55 GB/s) would have said Restore for the same
+        // state: it overstates the restore, which is why it is not the input.
+        let raw = RestoreRates { restore_bytes_per_s: 7.55e9, ..spark4b };
+        assert_eq!(restore_decision(2_940_000_000, 19_968, &raw), RestoreDecision::Restore);
+        // Ergo-like prefill of 4 tok/s with a state of about 1 GB (the size is
+        // an assumption, not a measurement): 20000 tokens take 5000 s.
+        let ergo = RestoreRates { restore_bytes_per_s: 0.48e9, prefill_tokens_per_s: 4.0, safety_margin: 1.0 };
+        assert_eq!(restore_decision(1_000_000_000, 20_000, &ergo), RestoreDecision::Restore);
+    }
+
+    #[test]
+    fn cost_model_edges() {
+        let r = RestoreRates { restore_bytes_per_s: 1e9, prefill_tokens_per_s: 1000.0, safety_margin: 0.5 };
+        // load 1 s, recompute 2 s: 1 < 2 * 0.5 is false at the margin.
+        assert_eq!(restore_decision(1_000_000_000, 2000, &r), RestoreDecision::Recompute);
+        assert_eq!(restore_decision(900_000_000, 2000, &r), RestoreDecision::Restore);
+        // Unusable rates fall back to restoring.
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let b = RestoreRates { prefill_tokens_per_s: bad, ..r };
+            assert_eq!(restore_decision(u64::MAX, 1, &b), RestoreDecision::Restore);
+        }
+    }
+
+    fn saved_prefix(name: &str) -> (PrefixStore, Vec<i32>, [u8; 32], Namespace) {
+        let mut s = store(name);
+        let mut be = backend(1);
+        let toks = prompt(40, 7);
+        let ns = Namespace::default();
+        let cancel = AtomicBool::new(false);
+        prefill_cached(&mut s, &mut be, 0, &ns, &toks, None, &cancel).unwrap();
+        (s, toks, [1; 32], ns)
+    }
+
+    #[test]
+    fn the_policy_gates_the_lookup() {
+        let (s, toks, m, ns) = saved_prefix("policy");
+        let name = FakeBackend::kind().as_str();
+        let mut s = s;
+        assert!(s.lookup(&m, name, &ns, &toks).is_some(), "default policy without rates restores");
+        s.policy = RestorePolicy::Never;
+        assert!(s.lookup(&m, name, &ns, &toks).is_none());
+        assert!(s.skipped_by_policy() >= 1);
+        s.policy = RestorePolicy::Always;
+        assert!(s.lookup(&m, name, &ns, &toks).is_some());
+        // Cost model: tiny restore rate makes the stored state not worth it,
+        // and the entry stays for a later, different decision.
+        s.policy = RestorePolicy::CostModel;
+        s.rates = Some(RestoreRates { restore_bytes_per_s: 1.0, prefill_tokens_per_s: 1e9, safety_margin: 1.0 });
+        let held = s.len();
+        assert!(s.lookup(&m, name, &ns, &toks).is_none());
+        assert_eq!(s.len(), held);
+        s.rates = Some(RestoreRates { restore_bytes_per_s: 1e12, prefill_tokens_per_s: 1.0, safety_margin: 1.0 });
+        assert!(s.lookup(&m, name, &ns, &toks).is_some());
     }
 }
