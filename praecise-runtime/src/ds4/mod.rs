@@ -12,15 +12,17 @@
 //! - [`probe`]: read-only GGUF header probe that decides, from the header
 //!   alone, whether a file is ds4 layout ([`Backend::Ds4`]) or upstream
 //!   layout (stays on llama.cpp).
-//! - [`plan`]: maps the host's memory budget to ds4's resident budget
-//!   (`--gpu-vram`) and its expert cache.
-//! - [`engine`]: [`Ds4Engine`], the single-session engine over a [`Ds4Core`]
+//! - [`plan`]: ds4's memory needs and the two settings ds4 is opened with
+//!   (`--gpu-vram`, the expert cache); the node's budget is split by
+//!   `praecise-host`'s `BudgetManager`.
+//! - [`engine`]: [`Ds4Engine`], the single-session engine over a [`ModelBackend`]
 //!   (cancellation, streaming, counts, busy refusal).
 //! - [`stage`]: layer-range stages of Ergo ([`StageRunner`], the `f32` hidden
 //!   state API; [`native::Ds4Stage`] over ds4, [`FakeStage`] for tests).
-//! - `native` (feature `ds4`): the [`Ds4Core`] over the linked ds4 library.
+//! - `native` (feature `ds4`): the [`ModelBackend`] over the linked ds4 library.
 //!
 //! [`Backend::Ds4`]: crate::backend::Backend::Ds4
+//! [`ModelBackend`]: crate::model_backend::ModelBackend
 
 pub mod engine;
 #[cfg(feature = "ds4")]
@@ -31,8 +33,8 @@ pub mod plan;
 pub mod probe;
 pub mod stage;
 
-pub use engine::{Ds4Core, Ds4Engine, Ds4Output, Ds4Request, Finish, Prefill};
-pub use plan::{MemoryPlan, plan_memory};
+pub use engine::{Ds4Engine, Ds4Output, Ds4Request, Finish};
+pub use plan::{MemoryPlan, ds4_needs};
 pub use probe::{Layout, Probe, probe_file, select_backend};
 pub use stage::{ERGO_LAYERS, FakeStage, HIDDEN, StageInfo, StageRunner};
 

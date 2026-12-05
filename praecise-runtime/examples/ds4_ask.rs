@@ -15,7 +15,8 @@ use std::time::Instant;
 
 use praecise_runtime::ds4::native::{OpenOptions, open};
 use praecise_runtime::ds4::plan::GIB;
-use praecise_runtime::ds4::{Ds4Request, plan_memory, probe_file};
+use praecise_host::BudgetManager;
+use praecise_runtime::ds4::{Ds4Request, MemoryPlan, ds4_needs, probe_file};
 
 fn main() {
     if let Err(e) = run() {
@@ -45,7 +46,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let probe = probe_file(&model)?;
     eprintln!("probe: layout {:?}, backend {}", probe.layout(), probe.backend());
-    let memory = plan_memory(budget_gib * GIB, None)?;
+    let granted = BudgetManager::new(budget_gib * GIB).grant("ds4", &ds4_needs(None), None)?;
+    let memory = MemoryPlan::from(&granted);
     eprintln!(
         "plan: resident (gpu-vram) {:.1} GiB, expert cache {:.1} GiB",
         memory.gpu_vram_bytes as f64 / GIB as f64,

@@ -1,55 +1,16 @@
 //! [`Ds4Engine`]: one request at a time over a ds4 session.
 //!
-//! The engine is generic over [`Ds4Core`], the few operations it needs from
-//! ds4, so the request loop (streaming, stop handling, cancellation, counts,
-//! refusing a second caller) is tested without a model. The linked ds4
-//! library is the [`Ds4Core`] in `super::native`.
+//! The engine is generic over [`ModelBackend`], so the request loop
+//! (streaming, stop handling, cancellation, counts, refusing a second
+//! caller) is tested without a model. The linked ds4 library is the
+//! [`ModelBackend`] in `super::native`.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use super::{Ds4Error, Result};
-
-/// How a prefill ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Prefill {
-    /// The prompt is in the session.
-    Done,
-    /// The cancel flag stopped it.
-    Cancelled,
-}
-
-/// The operations the engine needs from ds4. A core holds one model and one
-/// session.
-pub trait Ds4Core: Send {
-    /// Tokens of a chat prompt (`system` optional) up to the assistant turn.
-    ///
-    /// # Errors
-    /// When ds4 cannot render the prompt.
-    fn encode_chat(&mut self, system: Option<&str>, prompt: &str) -> Result<Vec<i32>>;
-    /// Bring the session to exactly `tokens` (ds4 reuses a common prefix).
-    /// `cancel` is checked while it runs.
-    ///
-    /// # Errors
-    /// When ds4 fails the prefill.
-    fn prefill(&mut self, tokens: &[i32], cancel: &AtomicBool) -> Result<Prefill>;
-    /// The next token from the session's logits. `temperature <= 0` is argmax.
-    fn sample(&mut self, temperature: f32, top_p: f32, min_p: f32, rng: &mut u64) -> i32;
-    /// Feed `token` back and advance one position.
-    ///
-    /// # Errors
-    /// When ds4 fails the step.
-    fn eval(&mut self, token: i32) -> Result<()>;
-    /// Whether `token` ends the reply.
-    fn is_stop(&self, token: i32) -> bool;
-    /// The bytes of `token`'s text (a piece may end inside a UTF-8 character).
-    fn token_bytes(&self, token: i32) -> Vec<u8>;
-    /// Tokens in the session now.
-    fn position(&self) -> usize;
-    /// Context size of the session.
-    fn capacity(&self) -> usize;
-}
+use crate::model_backend::{ModelBackend, Prefill, SampleParams};
 
 /// One request.
 #[derive(Debug, Clone, PartialEq)]
@@ -176,11 +137,11 @@ impl Utf8Stream {
 /// another runs is refused with [`Ds4Error::Busy`], never queued behind a
 /// request that can take minutes.
 #[derive(Debug)]
-pub struct Ds4Engine<C: Ds4Core> {
+pub struct Ds4Engine<C: ModelBackend<Error = Ds4Error>> {
     core: Mutex<C>,
 }
 
-impl<C: Ds4Core> Ds4Engine<C> {
+impl<C: ModelBackend<Error = Ds4Error>> Ds4Engine<C> {
     /// An engine over `core`.
     pub fn new(core: C) -> Self {
         Self {
@@ -217,7 +178,7 @@ impl<C: Ds4Core> Ds4Engine<C> {
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
         };
         let tokens = core.encode_chat(request.system.as_deref(), &request.prompt)?;
-        let capacity = core.capacity();
+        let capacity = core.capabilities().context_size as usize;
         if tokens.len() >= capacity {
             return Err(Ds4Error::PromptTooLong {
                 tokens: tokens.len(),
@@ -225,7 +186,7 @@ impl<C: Ds4Core> Ds4Engine<C> {
             });
         }
         let started = Instant::now();
-        let prefilled = core.prefill(&tokens, cancel)?;
+        let prefilled = core.prefill(0, &tokens, cancel)?;
         let prefill_secs = started.elapsed().as_secs_f64();
         let mut out = Ds4Output {
             text: String::new(),
@@ -239,7 +200,7 @@ impl<C: Ds4Core> Ds4Engine<C> {
             out.finish = Finish::Cancelled;
             return Ok(out);
         }
-        let room = capacity.saturating_sub(core.position()).saturating_sub(1);
+        let room = capacity.saturating_sub(core.position(0)).saturating_sub(1);
         let limit = room.min(request.max_tokens as usize);
         let mut rng = if request.seed == 0 {
             clock_seed()
@@ -253,7 +214,12 @@ impl<C: Ds4Core> Ds4Engine<C> {
                 out.finish = Finish::Cancelled;
                 break;
             }
-            let token = core.sample(request.temperature, request.top_p, request.min_p, &mut rng);
+            let params = SampleParams {
+                temperature: request.temperature,
+                top_p: request.top_p,
+                min_p: request.min_p,
+            };
+            let token = core.sample(0, &params, &mut rng);
             if core.is_stop(token) {
                 out.finish = Finish::Stop;
                 break;
@@ -267,7 +233,7 @@ impl<C: Ds4Core> Ds4Engine<C> {
             if out.completion_tokens >= limit {
                 break;
             }
-            core.eval(token)?;
+            core.decode(&[(0, token)])?;
         }
         let rest = text.finish();
         if !rest.is_empty() {
@@ -294,6 +260,8 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+    use crate::backend::Backend;
+    use crate::model_backend::{BackendBudget, BackendCaps, BackendStats, MemoryNeeds, ModelSpec, SeqId};
 
     /// A model that replies with a fixed token script, one byte string per
     /// token; token 0 is the stop token.
@@ -323,11 +291,24 @@ mod tests {
         }
     }
 
-    impl Ds4Core for Script {
+    impl ModelBackend for Script {
+        type Error = Ds4Error;
+        fn kind() -> Backend {
+            Backend::Ds4
+        }
+        fn needs(_: &ModelSpec) -> Result<MemoryNeeds> {
+            Err(Ds4Error::Engine("a scripted model has no file".into()))
+        }
+        fn load(_: &ModelSpec, _: &BackendBudget) -> Result<Self> {
+            Err(Ds4Error::Engine("a scripted model has no file".into()))
+        }
+        fn capabilities(&self) -> BackendCaps {
+            BackendCaps { max_sequences: 1, context_size: u32::try_from(self.cap).unwrap(), stages: false }
+        }
         fn encode_chat(&mut self, _: Option<&str>, _: &str) -> Result<Vec<i32>> {
             Ok(self.prompt.clone())
         }
-        fn prefill(&mut self, tokens: &[i32], cancel: &AtomicBool) -> Result<Prefill> {
+        fn prefill(&mut self, _: SeqId, tokens: &[i32], cancel: &AtomicBool) -> Result<Prefill> {
             self.prefill_calls += 1;
             self.seen_prompt = tokens.to_vec();
             if let Some(g) = &self.gate {
@@ -339,7 +320,7 @@ mod tests {
             self.pos = tokens.len();
             Ok(Prefill::Done)
         }
-        fn sample(&mut self, _: f32, _: f32, _: f32, _: &mut u64) -> i32 {
+        fn sample(&mut self, _: SeqId, _: &SampleParams, _: &mut u64) -> i32 {
             // token ids are 1.. for reply pieces, 0 after the script ends
             if self.cursor < self.reply.len() {
                 i32::try_from(self.cursor + 1).unwrap()
@@ -347,7 +328,7 @@ mod tests {
                 0
             }
         }
-        fn eval(&mut self, _: i32) -> Result<()> {
+        fn decode(&mut self, _: &[(SeqId, i32)]) -> Result<()> {
             self.cursor += 1;
             self.pos += 1;
             Ok(())
@@ -358,11 +339,11 @@ mod tests {
         fn token_bytes(&self, token: i32) -> Vec<u8> {
             self.reply[usize::try_from(token).unwrap() - 1].clone()
         }
-        fn position(&self) -> usize {
+        fn position(&self, _: SeqId) -> usize {
             self.pos
         }
-        fn capacity(&self) -> usize {
-            self.cap
+        fn stats(&self) -> BackendStats {
+            BackendStats::default()
         }
     }
 

@@ -1,4 +1,4 @@
-//! From the host's memory budget to ds4's two memory settings.
+//! ds4's memory needs, and the two settings it is opened with.
 //!
 //! ds4 keeps a resident set in GPU-visible memory (`--gpu-vram`) and streams
 //! the routed experts from the SSD through a cache (`--ssd-streaming-cache-
@@ -7,14 +7,13 @@
 //! 36.7 GiB expert cache, 1.39 tokens/s generating and 4.5 tokens/s
 //! prefilling.
 //!
-//! The resident budget is the part of the host's budget ds4 cannot run
-//! without; the cache gets what remains once a headroom for the KV cache,
-//! scratch buffers and the operating system is held back. A budget that
-//! cannot hold the resident set, the headroom and a minimum cache is
-//! refused, not squeezed: a cache too small to hold the experts a token
-//! needs thrashes the SSD.
+//! This module only states what ds4 needs ([`ds4_needs`]) and turns the
+//! budget it was granted into its two settings ([`MemoryPlan`]). Splitting a
+//! node's memory is not done here: `praecise-host`'s `BudgetManager` reads the
+//! needs, holds back the headroom, gives the cache what remains and refuses a
+//! budget too small for the resident set, the headroom and a minimum cache.
 
-use super::{Ds4Error, Result};
+use crate::model_backend::{BackendBudget, MemoryNeeds};
 
 /// 1 GiB.
 pub const GIB: u64 = 1 << 30;
@@ -47,39 +46,30 @@ impl MemoryPlan {
     }
 }
 
-/// Split `budget_bytes`, the memory the host grants this engine, between the
-/// resident set and the expert cache. `resident_bytes` overrides the measured
-/// [`RESIDENT_BYTES`] (another quantisation of the model needs another
-/// amount).
-///
-/// # Errors
-/// [`Ds4Error::BudgetTooSmall`] when the budget is below the resident set,
-/// the headroom and [`MIN_CACHE_BYTES`].
-pub fn plan_memory(budget_bytes: u64, resident_bytes: Option<u64>) -> Result<MemoryPlan> {
-    let resident = resident_bytes.unwrap_or(RESIDENT_BYTES);
-    let needed = resident
-        .saturating_add(HEADROOM_BYTES)
-        .saturating_add(MIN_CACHE_BYTES);
-    let Some(spare) = budget_bytes.checked_sub(resident.saturating_add(HEADROOM_BYTES)) else {
-        return Err(Ds4Error::BudgetTooSmall {
-            budget: budget_bytes,
-            needed,
-        });
-    };
-    if spare < MIN_CACHE_BYTES || needed == u64::MAX {
-        return Err(Ds4Error::BudgetTooSmall {
-            budget: budget_bytes,
-            needed,
-        });
+/// What ds4 needs to serve a model: `resident_bytes` of weights (the measured
+/// [`RESIDENT_BYTES`] when `None`; another quantisation needs another amount),
+/// the headroom and a minimum expert cache. ds4 counts its KV cache and
+/// scratch inside the headroom, so no separate KV is declared.
+#[must_use]
+pub const fn ds4_needs(resident_bytes: Option<u64>) -> MemoryNeeds {
+    MemoryNeeds {
+        resident_bytes: match resident_bytes {
+            Some(b) => b,
+            None => RESIDENT_BYTES,
+        },
+        kv_bytes: 0,
+        headroom_bytes: HEADROOM_BYTES,
+        min_expert_cache_bytes: MIN_CACHE_BYTES,
     }
-    // whole MiB: ds4 takes the cache as a size and rounds it itself
-    let cache = spare & !((1 << 20) - 1);
-    Ok(MemoryPlan {
-        // ds4 reads --gpu-vram as the WHOLE GPU budget (resident weights, KV and scratch, expert cache),
-        // measured: --gpu-vram 80 with a 38 GB cache gave 39.5 + 3.3 + 36.7 GiB
-        gpu_vram_bytes: resident.saturating_add(HEADROOM_BYTES).saturating_add(cache),
-        cache_bytes: cache,
-    })
+}
+
+impl From<&BackendBudget> for MemoryPlan {
+    /// ds4 reads `--gpu-vram` as the WHOLE GPU budget (resident weights, KV
+    /// and scratch, expert cache), measured: `--gpu-vram 80` with a 38 GB
+    /// cache gave 39.5 + 3.3 + 36.7 GiB.
+    fn from(b: &BackendBudget) -> Self {
+        Self { gpu_vram_bytes: b.total_bytes(), cache_bytes: b.expert_cache_bytes }
+    }
 }
 
 #[cfg(test)]
@@ -87,45 +77,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_measured_spark_split_comes_out_of_an_80_gib_budget() {
-        let p = plan_memory(80 * GIB, None).unwrap();
-        // the whole budget goes to ds4 as --gpu-vram; 80 - 39.5 - 4 = 36.5 GiB of it is the cache (36.7 GiB measured)
+    fn the_needs_are_the_measured_ergo_numbers() {
+        let n = ds4_needs(None);
+        assert_eq!(n.resident_bytes, 39 * GIB + GIB / 2);
+        assert_eq!(n.headroom_bytes, 4 * GIB);
+        assert_eq!(n.min_expert_cache_bytes, 4 * GIB);
+        assert_eq!(n.kv_bytes, 0);
+        assert_eq!(ds4_needs(Some(20 * GIB)).resident_bytes, 20 * GIB);
+    }
+
+    #[test]
+    fn the_whole_granted_budget_is_gpu_vram() {
+        let b = BackendBudget {
+            resident_bytes: RESIDENT_BYTES,
+            kv_bytes: 0,
+            headroom_bytes: HEADROOM_BYTES,
+            expert_cache_bytes: 36 * GIB + GIB / 2,
+        };
+        let p = MemoryPlan::from(&b);
         assert_eq!(p.gpu_vram_bytes, 80 * GIB);
         assert_eq!(p.cache_bytes, 36 * GIB + GIB / 2);
         assert_eq!(p.claim_bytes(), 80 * GIB);
-    }
-
-    #[test]
-    fn everything_above_the_resident_set_and_headroom_goes_to_the_cache() {
-        let a = plan_memory(90 * GIB, None).unwrap();
-        let b = plan_memory(100 * GIB, None).unwrap();
-        assert_eq!(b.cache_bytes - a.cache_bytes, 10 * GIB);
-        assert_eq!(b.gpu_vram_bytes - a.gpu_vram_bytes, 10 * GIB);
-    }
-
-    #[test]
-    fn a_budget_that_cannot_hold_a_cache_is_refused() {
-        let least = RESIDENT_BYTES + HEADROOM_BYTES + MIN_CACHE_BYTES;
-        assert!(plan_memory(least, None).is_ok());
-        let e = plan_memory(least - 1, None).unwrap_err();
-        assert!(
-            matches!(e, Ds4Error::BudgetTooSmall { budget, needed } if budget == least - 1 && needed == least),
-            "{e}"
-        );
-        assert!(plan_memory(0, None).is_err());
-    }
-
-    #[test]
-    fn another_quantisation_brings_its_own_resident_set() {
-        let p = plan_memory(60 * GIB, Some(20 * GIB)).unwrap();
-        assert_eq!(p.gpu_vram_bytes, 60 * GIB);
-        assert_eq!(p.cache_bytes, 36 * GIB);
-        assert!(plan_memory(u64::MAX, Some(u64::MAX)).is_err());
-    }
-
-    #[test]
-    fn the_cache_is_whole_mebibytes() {
-        let p = plan_memory(80 * GIB + 12345, None).unwrap();
-        assert_eq!(p.cache_bytes % (1 << 20), 0);
     }
 }

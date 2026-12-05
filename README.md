@@ -162,7 +162,9 @@ it: llama.cpp in its own process, and any hosted backend in a **runtime host**.
   by another engine, or a second host for the same model, is refused with
   `Error::Conflict`. A model is never in memory twice.
 - **One memory budget.** Each claim reserves the model's memory from a `Budget`
-  shared by every engine: the application's own ledger, or a `FixedBudget`.
+  shared by every engine: the application's own ledger, or a `BudgetManager`,
+  which also splits a backend's share into weights, KV, expert cache and
+  headroom (`docs/model-backend.md`).
 - **Confined, not trusted.** A runtime host is a child process the application
   starts by re-running its own executable as the confinement launcher (call
   `praecise_host::sandbox::enter_if_requested()` first thing in `main`). It
