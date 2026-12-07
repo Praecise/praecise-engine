@@ -356,8 +356,8 @@ is only as right as its assumptions, and the only test of those is measurement.
 ## Crates
 
 - `llama-cpp-sys-2` — low-level FFI; pulls the llama.cpp backend (the Praecise
-  fork, synced with upstream llama.cpp 1.1.0 of 2026-11-26, which adds Inkling 2
-  and Inkling 2 Mini; that sync is built on the CPU only, and no GPU backend
+  fork, synced with upstream llama.cpp v1.1.1 of 2026-12-04, which adds Qwen4 and its
+  `qwen4` pre-tokenizer on top of 1.1.0 (Inkling 2 and Inkling 2 Mini); that sync is built on the CPU only, and no GPU backend
   has been compiled against it).
 - `llama-cpp-2` — safe Rust bindings, including the speculative-decode primitives.
 - `praecise-hardware` — the hardware layer: which accelerators a machine has
