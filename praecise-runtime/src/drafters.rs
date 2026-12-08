@@ -155,6 +155,13 @@ pub const CATALOGUE: &[Drafter] = &[
         trained_block_size: 8,
     },
     Drafter {
+        repo: "RadixArk/Qwen4-35B-A3B-Dflash2",
+        target: "Qwen/Qwen4-35B-A3B",
+        algorithm: DraftAlgorithm::DFlash2,
+        licence: Licence::Apache2,
+        trained_block_size: 8,
+    },
+    Drafter {
         repo: "z-lab/Muse-Glimmer-30B-DFlash2",
         target: "Muse-Glimmer-30B",
         algorithm: DraftAlgorithm::DFlash2,
@@ -390,6 +397,16 @@ pub fn preflight(drafter: &Drafter, intent: &DeploymentIntent) -> Vec<Trap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4_drafter_is_catalogued_with_its_trained_block() {
+        let q = find("RadixArk/Qwen4-35B-A3B-Dflash2").expect("in the catalogue");
+        assert_eq!(q.licence, Licence::Apache2);
+        assert_eq!(q.trained_block_size, 8);
+        assert_eq!(q.vllm_speculative_tokens(), 7);
+        assert!(q.ensure_permissive().is_ok());
+        assert_eq!(for_target("Qwen/Qwen4-35B-A3B").map(|d| d.repo), Some(q.repo));
+    }
 
     #[test]
     fn the_catalogue_is_not_empty_and_has_permissive_entries() {
