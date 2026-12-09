@@ -102,6 +102,15 @@ impl Video {
     }
 }
 
+impl Video {
+    /// The frames with `audio` as their soundtrack, as an uncompressed AVI
+    /// (24-bit RGB frames, 16-bit PCM sound interleaved per frame).
+    #[must_use]
+    pub fn avi(&self, audio: &crate::music::Audio) -> Vec<u8> {
+        avi::encode(self, audio)
+    }
+}
+
 fn rational(fps: f32) -> (u32, u32) {
     let den = 1000u32;
     ((f64::from(fps) * f64::from(den)).round() as u32, den)
@@ -138,7 +147,13 @@ fn append(base: &str, addition: &str) -> String {
 
 /// Latent grid `(frames, height, width)` of a request.
 fn grid(req: &VideoRequest) -> (usize, usize, usize) {
-    (((req.num_frames - 1) / 4 + 1) as usize, (req.height / 16) as usize, (req.width / 16) as usize)
+    grid_of(req.num_frames, req.height, req.width)
+}
+
+/// Latent grid `(frames, height, width)` of `num_frames` frames of
+/// `height` x `width`.
+fn grid_of(num_frames: u32, height: u32, width: u32) -> (usize, usize, usize) {
+    (((num_frames - 1) / 4 + 1) as usize, (height / 16) as usize, (width / 16) as usize)
 }
 
 impl Cosmos3 {
@@ -164,7 +179,7 @@ impl Cosmos3 {
         let sched: UniPcConfig = parse(files.json("scheduler/scheduler_config.json")?, "scheduler config")?;
         sched.validate()?;
 
-        let backend = Backend::select(opts.cpu_threads)?;
+        let backend = opts.backend()?;
         tracing::info!(backend = backend.name(), gpu = backend.is_gpu(), "video backend selected");
         let exact = opts.precision == Precision::F32;
         let tf_files = SafeTensors::open(&files.weights("transformer")?)?;
@@ -376,8 +391,8 @@ impl Cosmos3 {
         for ids in if use_cfg { vec![cond_ids, uncond_ids] } else { vec![cond_ids] } {
             let cache = self.text_cache(ids)?;
             let mut g = Graph::new(&self.backend)?;
-            let io = cosmos3::build_gen(&mut g, &self.cfg, &self.tf, &cache, n, cond, self.exact);
-            g.finish(&[io.out])?;
+            let io = cosmos3::build_gen(&mut g, &self.cfg, &self.tf, &cache, n, cond, None, self.exact);
+            g.finish(&[io.out.expect("a noisy video token")])?;
             let (cos, sin) = self.cfg.rotary_tables(&self.video_positions(ids.len(), lt, gh, gw, fps));
             passes.push((g, io, cache, cos, sin));
         }
@@ -395,7 +410,7 @@ impl Cosmos3 {
                 g.set_f32(io.sin, sin);
                 g.compute()?;
                 evaluations += 1;
-                preds.push(self.velocity(&g.read_f32(io.out), cond_frames, shape));
+                preds.push(self.velocity(&g.read_f32(io.out.expect("a noisy video token")), cond_frames, shape));
             }
             let v = if use_cfg {
                 preds[1].iter().zip(&preds[0]).map(|(u, c)| u + guidance * (c - u)).collect()
@@ -531,8 +546,15 @@ impl Cosmos3 {
     }
 }
 
+mod action;
+mod avi;
+pub use action::{action_caption, action_resolution_tier, ActionMode, ActionOutput, ActionRequest, Embodiment};
+
 #[cfg(test)]
 mod parity;
+
+#[cfg(test)]
+mod action_parity;
 
 #[cfg(test)]
 mod tests {
