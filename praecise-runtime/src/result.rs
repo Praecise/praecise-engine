@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 /// the token counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[non_exhaustive]
 pub enum StopReason {
     /// The model emitted an end-of-generation token.
     Eos,
@@ -16,9 +15,6 @@ pub enum StopReason {
     Length,
     /// Decoded text ended with one of the configured stop sequences.
     StopSequence,
-    /// The caller asked the engine to yield the request's slot: decoding
-    /// stopped at a token boundary and the result holds the tokens so far.
-    Preempted,
 }
 
 impl StopReason {
@@ -41,7 +37,6 @@ impl StopReason {
             Self::Eos => "eos",
             Self::Length => "length",
             Self::StopSequence => "stop_sequence",
-            Self::Preempted => "preempted",
         }
     }
 }
@@ -141,7 +136,7 @@ pub(crate) fn new_call_id() -> String {
     let mut bytes = [0u8; 12];
     // An id only has to be unique within a conversation; on the rare
     // platform without an entropy source the zero id is still well formed.
-    let _ = getrandom::fill(&mut bytes);
+    let _ = getrandom::getrandom(&mut bytes);
     format!("call_{}", hex::encode(bytes))
 }
 
@@ -200,18 +195,6 @@ impl ChatMessage {
             role: role.into(),
             content: content.into(),
             ..Default::default()
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_wire_spelling_of_every_stop_reason_is_its_serde_name() {
-        for reason in [StopReason::Eos, StopReason::Length, StopReason::StopSequence, StopReason::Preempted] {
-            assert_eq!(serde_json::to_value(reason).unwrap(), reason.as_str(), "{reason:?}");
         }
     }
 }

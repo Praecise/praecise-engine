@@ -383,15 +383,7 @@ fn grpo_raises_a_verifiable_reward() {
     let mut reference = serving(model());
     let mut t = trainer_for(Objective::Grpo { clip: 0.2, kl_weight: 0.01 }, adamw());
     let prompt = [1, 2];
-    // Reward a token the starting policy does emit, but rarely (rank 3 of the first position):
-    // a group whose rollouts all score 0 has zero advantages and no gradient, so a rewarded
-    // token the policy essentially never samples leaves the run waiting on a lucky draw.
-    let first = t.logits(&prompt).unwrap();
-    let row = &first[(prompt.len() - 1) * N_VOCAB..];
-    let mut ranked: Vec<usize> = (0..N_VOCAB).collect();
-    ranked.sort_by(|a, b| row[*b].total_cmp(&row[*a]));
-    let target = ranked[3] as i32;
-    let rewarder = TokenFraction { tokens: vec![target] };
+    let rewarder = TokenFraction { tokens: vec![7] };
     let reward = |seq: &[i32]| rewarder.score(&seq[..2], &seq[2..]).unwrap();
     let mut means = Vec::new();
     for step in 0..30u64 {

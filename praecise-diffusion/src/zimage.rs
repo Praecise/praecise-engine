@@ -6,14 +6,6 @@
 //! scale the prediction is pushed away from the empty prompt's,
 //! `cond + scale * (cond - uncond)`.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use std::time::Instant;
 
 use serde_json::Value;
@@ -294,10 +286,10 @@ impl ZImage {
 
     fn check(&self, req: &Request) -> Result<()> {
         let cell = 16;
-        if req.width == 0 || req.height == 0 || !req.width.is_multiple_of(cell) || !req.height.is_multiple_of(cell) {
+        if req.width == 0 || req.height == 0 || req.width % cell != 0 || req.height % cell != 0 {
             return Err(Error::Request(format!("width and height must be positive multiples of {cell}")));
         }
-        let (gh, gw) = (u64::from(req.height / cell), u64::from(req.width / cell));
+        let (gh, gw) = ((req.height / cell) as u64, (req.width / cell) as u64);
         if gh > self.cfg.axes_lens[1] || gw > self.cfg.axes_lens[2] {
             return Err(Error::Request("image larger than the rotary tables cover".into()));
         }

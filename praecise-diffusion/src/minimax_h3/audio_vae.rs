@@ -6,7 +6,7 @@
 //! strided convolution that doubles the width, then snake and an output
 //! convolution. A projection block maps the trunk to the latent width: a
 //! normed linear path plus causal attention whose heads are averaged and
-//! adaptively pooled to the latent width, followed by a pre-norm `GeGLU` MLP;
+//! adaptively pooled to the latent width, followed by a pre-norm GeGLU MLP;
 //! the posterior mean head finishes it. The decoder is a pointwise input
 //! projection and an anti-aliased AMP generator (shared with the LTX-2
 //! vocoder) whose output is clamped to `[-1, 1]`. Every convolution is
@@ -15,15 +15,6 @@
 //!
 //! Activations are laid out `[C, T]` (channels innermost). Latents are
 //! normalised with the checkpoint's `latents_mean` / `latents_std`.
-
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
 
 use std::collections::HashMap;
 

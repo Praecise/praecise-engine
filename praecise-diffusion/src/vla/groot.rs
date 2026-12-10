@@ -3,7 +3,7 @@
 //! flow-matching velocity, integrated from noise at `t = 0` to actions at
 //! `t = 1` by forward Euler.
 //!
-//! The backbone features pass a `LayerNorm` and a stack of self-attention
+//! The backbone features pass a LayerNorm and a stack of self-attention
 //! blocks. The state and the actions are embedded by per-embodiment
 //! projections (one embodiment's weights are loaded); the action embedding
 //! is fused with a sinusoidal embedding of the discretised time and gets a
@@ -14,15 +14,6 @@
 //! by the time embedding, its feed-forward is a tanh-GELU MLP. A modulated
 //! output norm and a per-embodiment decoder give the velocity of every
 //! action step.
-
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
 
 use std::path::Path;
 

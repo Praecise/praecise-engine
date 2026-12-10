@@ -22,15 +22,6 @@
 //! still single-threaded; [`enter_if_requested`] runs that path from `main`
 //! before anything else. When the kernel refuses unprivileged user namespaces
 //! the host is not started at all, and the error names the setting to change.
-//!
-//! [`Confinement::landlock_only`] is the reduced form for a machine whose
-//! kernel refuses unprivileged user namespaces and whose operator has chosen
-//! it explicitly: the same Landlock ruleset, syscall filter (internet sockets
-//! refused), `no_new_privs` and limits, without the namespaces. The host then
-//! still reaches no network and no file outside its rules, but shares the
-//! machine's process and IPC namespaces, so its /proc shows the machine's
-//! processes (files there stay subject to ownership and ptrace checks) and its
-//! /dev/shm is the machine's. It is never chosen automatically.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -58,10 +49,6 @@ pub struct Confinement {
     /// Bring up loopback in the host's network namespace and allow
     /// internet-family sockets on it; the namespace has no route out.
     pub loopback: bool,
-    /// Apply the Landlock ruleset, the syscall filter and the limits without
-    /// new namespaces (see the module documentation). Refuses `loopback`,
-    /// which needs a network namespace of its own.
-    pub landlock_only: bool,
 }
 
 impl Confinement {
@@ -69,9 +56,6 @@ impl Confinement {
         let mut args = vec![OsString::from(SANDBOX_ARG), OsString::from("--scratch"), self.scratch.clone().into()];
         if self.loopback {
             args.push("--loopback".into());
-        }
-        if self.landlock_only {
-            args.push("--landlock-only".into());
         }
         for p in &self.read_only {
             args.push("--ro".into());
@@ -86,29 +70,24 @@ impl Confinement {
     }
 }
 
-/// The accelerator device nodes present on this host: every vendor's, as
-/// [`praecise_hardware::confine::device_nodes`] recognises them (NVIDIA, AMD,
-/// the kernel's DRM and compute-accelerator classes, Ascend, Neuron,
-/// Tenstorrent, Adreno and Hexagon, Mali, Cambricon).
+/// The GPU device nodes present on this host.
 #[must_use]
 pub fn gpu_devices() -> Vec<PathBuf> {
-    praecise_hardware::confine::device_nodes(&praecise_hardware::detect::HostProbe)
-}
-
-/// Directories a vendor runtime installs into outside the system library
-/// paths (`/opt/rocm`, `/opt/intel`, `/usr/local/Ascend`, …) that exist on
-/// this host. A host that loads a vendor runtime reads them.
-#[must_use]
-pub fn runtime_roots() -> Vec<PathBuf> {
-    praecise_hardware::confine::runtime_roots(&praecise_hardware::detect::HostProbe)
-}
-
-/// The device-selection variables the operator set (`CUDA_VISIBLE_DEVICES`,
-/// `HIP_VISIBLE_DEVICES`, `ZE_AFFINITY_MASK`, `ASCEND_RT_VISIBLE_DEVICES`, …),
-/// to carry into a host's environment so the choice of devices holds there.
-#[must_use]
-pub fn selection_env() -> Vec<(String, String)> {
-    praecise_hardware::confine::selection_env()
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/dev") {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("nvidia") || name == "kfd" {
+                out.push(e.path());
+            }
+        }
+    }
+    if Path::new("/dev/dri").is_dir() {
+        out.push(PathBuf::from("/dev/dri"));
+    }
+    out.sort();
+    out
 }
 
 /// Start `program args...` confined by `c`, with piped stdin and stdout.
@@ -162,12 +141,6 @@ pub fn enter_if_requested() {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    reason = "kernel ABI values: libc constants whose C types differ by architecture (c_char, BPF fields, syscall numbers, rlim_t) are narrowed to the field they fill"
-)]
 mod linux {
     use super::Confinement;
     use std::ffi::{CString, OsString};
@@ -199,10 +172,6 @@ mod linux {
                 }
                 "--loopback" => {
                     c.loopback = true;
-                    i += 1;
-                }
-                "--landlock-only" => {
-                    c.landlock_only = true;
                     i += 1;
                 }
                 "--" => return Ok((c, args[i + 1..].to_vec())),
@@ -244,23 +213,10 @@ mod linux {
 
     /// Confine this process and exec the program as PID 1 of a new PID
     /// namespace; relays its exit status.
-    // Under AppArmor's unprivileged user namespace restriction the unshare
-    // succeeds but the namespace has no capabilities, so the refusal shows
-    // up at the first write to the id maps.
-    const ALLOW: &str = "Allow unprivileged user namespaces for this executable: on Ubuntu install an \
-         AppArmor profile granting `userns` to it (or set kernel.apparmor_restrict_unprivileged_userns=0); \
-         elsewhere check user.max_user_namespaces > 0 and kernel.unprivileged_userns_clone = 1";
-
     pub(super) fn launch(args: &[OsString]) -> std::result::Result<i32, String> {
         let (c, program) = parse(args)?;
         if program.is_empty() {
             return Err("no program given".into());
-        }
-        if c.landlock_only {
-            if c.loopback {
-                return Err("loopback needs a network namespace; it cannot be granted without namespaces".into());
-            }
-            return Err(confine_and_exec(&c, &program, false));
         }
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
@@ -269,6 +225,12 @@ mod linux {
             | libc::CLONE_NEWNET
             | libc::CLONE_NEWIPC
             | libc::CLONE_NEWPID;
+        // Under AppArmor's unprivileged user namespace restriction the unshare
+        // succeeds but the namespace has no capabilities, so the refusal shows
+        // up at the first write to the id maps.
+        const ALLOW: &str = "Allow unprivileged user namespaces for this executable: on Ubuntu install an \
+             AppArmor profile granting `userns` to it (or set kernel.apparmor_restrict_unprivileged_userns=0); \
+             elsewhere check user.max_user_namespaces > 0 and kernel.unprivileged_userns_clone = 1";
         if unsafe { libc::unshare(flags) } != 0 {
             return Err(format!("the kernel refused new user namespaces ({}). {ALLOW}", errno()));
         }
@@ -284,7 +246,7 @@ mod linux {
         if pid > 0 {
             let mut status = 0;
             loop {
-                let r = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+                let r = unsafe { libc::waitpid(pid, &mut status, 0) };
                 if r == pid {
                     break;
                 }
@@ -313,37 +275,6 @@ mod linux {
             {
                 return Err(format!("mounting /proc: {}", errno()));
             }
-            // a /dev/shm of the host's own, for POSIX semaphores and shared memory
-            let tmpfs = CString::new("tmpfs").unwrap();
-            let shm = CString::new("/dev/shm").unwrap();
-            let opts = CString::new("mode=1777,size=50%").unwrap();
-            if std::path::Path::new("/dev/shm").is_dir()
-                && unsafe {
-                    libc::mount(tmpfs.as_ptr(), shm.as_ptr(), tmpfs.as_ptr(), libc::MS_NOSUID | libc::MS_NODEV, opts.as_ptr().cast())
-                } != 0
-            {
-                return Err(format!("mounting /dev/shm: {}", errno()));
-            }
-            Err(confine_and_exec(&c, &program, true))
-        };
-        match child() {
-            Ok(()) => unreachable!("exec returned without an error"),
-            Err(e) => {
-                eprintln!("runtime host confinement refused: {e}");
-                unsafe { libc::_exit(super::EXIT_REFUSED) };
-            }
-        }
-    }
-
-    /// Apply limits, `no_new_privs`, the Landlock ruleset and the syscall
-    /// filter to this process and exec the program. Returns only on failure,
-    /// with the reason. `namespaced` says the process is PID 1 of new
-    /// namespaces; otherwise it is the launcher itself and dies with its parent.
-    fn confine_and_exec(c: &Confinement, program: &[OsString], namespaced: bool) -> String {
-        let run = || -> std::result::Result<(), String> {
-            if !namespaced && unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
-                return Err(format!("PR_SET_PDEATHSIG: {}", errno()));
-            }
             limits()?;
             if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
                 return Err(format!("no_new_privs: {}", errno()));
@@ -351,7 +282,7 @@ mod linux {
             if c.loopback {
                 loopback_up()?;
             }
-            landlock(c)?;
+            landlock(&c)?;
             seccomp(c.loopback)?;
             let prog: Vec<CString> = program
                 .iter()
@@ -362,16 +293,19 @@ mod linux {
             unsafe { libc::execvp(prog[0].as_ptr(), argv.as_ptr()) };
             Err(format!("exec {}: {}", program[0].to_string_lossy(), errno()))
         };
-        match run() {
+        match child() {
             Ok(()) => unreachable!("exec returned without an error"),
-            Err(e) => e,
+            Err(e) => {
+                eprintln!("runtime host confinement refused: {e}");
+                unsafe { libc::_exit(super::EXIT_REFUSED) };
+            }
         }
     }
 
     fn limits() -> std::result::Result<(), String> {
-        for (res, v) in [(libc::RLIMIT_CORE, 0), (libc::RLIMIT_NOFILE, 4096)] {
+        for (res, v) in [(libc::RLIMIT_CORE, 0u64), (libc::RLIMIT_NOFILE, 4096)] {
             let l = libc::rlimit { rlim_cur: v, rlim_max: v };
-            if unsafe { libc::setrlimit(res, &raw const l) } != 0 {
+            if unsafe { libc::setrlimit(res, &l) } != 0 {
                 return Err(format!("setrlimit: {}", errno()));
             }
         }
@@ -393,10 +327,6 @@ mod linux {
     const FS_MAKE_BLOCK: u64 = 1 << 11;
     const FS_MAKE_SYM: u64 = 1 << 12;
     const FS_ALL_V1: u64 = (1 << 13) - 1;
-    // Landlock ABI v2: moving or linking a file between directories. Without
-    // it every such rename fails with EXDEV, even inside the scratch directory.
-    const FS_REFER: u64 = 1 << 13;
-    const CREATE_RULESET_VERSION: u32 = 1;
     const READ: u64 = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR;
     const WRITE: u64 = FS_WRITE_FILE
         | FS_REMOVE_DIR
@@ -424,15 +354,11 @@ mod linux {
     /// named is refused; the system's executables and libraries are named
     /// read-only because the interpreter needs them.
     fn landlock(c: &Confinement) -> std::result::Result<(), String> {
-        let abi = unsafe {
-            libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<RulesetAttr>(), 0usize, CREATE_RULESET_VERSION)
-        };
-        let refer = if abi >= 2 { FS_REFER } else { 0 };
-        let attr = RulesetAttr { handled_access_fs: FS_ALL_V1 | refer };
+        let attr = RulesetAttr { handled_access_fs: FS_ALL_V1 };
         let fd = unsafe {
             libc::syscall(
                 libc::SYS_landlock_create_ruleset,
-                &raw const attr,
+                &attr as *const RulesetAttr,
                 std::mem::size_of::<RulesetAttr>(),
                 0u32,
             )
@@ -445,22 +371,13 @@ mod linux {
             rules.push((PathBuf::from(sys), READ));
         }
         rules.push((PathBuf::from("/dev/null"), READ | FS_WRITE_FILE));
-        // Writable files under /proc: the CUDA driver names its threads through
-        // /proc/self/task/<tid>/comm and fails to initialise when it cannot.
-        // Ownership and ptrace checks still govern every such write; with
-        // namespaces this /proc shows only the host's own processes.
-        rules.push((PathBuf::from("/proc"), READ | FS_WRITE_FILE));
-        // POSIX semaphores and shared memory (Python's multiprocessing locks
-        // among them) live in /dev/shm: with namespaces a fresh one of the
-        // host's own, without them the machine's.
-        rules.push((PathBuf::from("/dev/shm"), READ | WRITE));
         for p in &c.read_only {
             rules.push((p.clone(), READ));
         }
         for p in &c.devices {
             rules.push((p.clone(), READ | FS_WRITE_FILE));
         }
-        rules.push((c.scratch.clone(), READ | WRITE | refer));
+        rules.push((c.scratch.clone(), READ | WRITE));
         for (path, access) in rules {
             if !path.exists() {
                 continue;
@@ -473,7 +390,7 @@ mod linux {
             // A rule on a file may only carry file rights.
             let access = if path.is_dir() { access } else { access & (FS_EXECUTE | FS_READ_FILE | FS_WRITE_FILE) };
             let rule = PathBeneath { allowed_access: access, parent_fd: pfd };
-            let r = unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd, RULE_PATH_BENEATH, &raw const rule, 0u32) };
+            let r = unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd, RULE_PATH_BENEATH, &rule as *const PathBeneath, 0u32) };
             unsafe { libc::close(pfd) };
             if r != 0 {
                 return Err(format!("Landlock rule for {}: {}", path.display(), errno()));
@@ -493,7 +410,7 @@ mod linux {
         libc::SYS_process_vm_readv,
         libc::SYS_process_vm_writev,
         libc::SYS_kexec_load,
-        SYS_KEXEC_FILE_LOAD,
+        libc::SYS_kexec_file_load,
         libc::SYS_init_module,
         libc::SYS_finit_module,
         libc::SYS_delete_module,
@@ -519,17 +436,6 @@ mod linux {
     const AUDIT_ARCH: u32 = 0xC000_003E;
     #[cfg(target_arch = "aarch64")]
     const AUDIT_ARCH: u32 = 0xC000_00B7;
-    #[cfg(target_arch = "arm")]
-    const AUDIT_ARCH: u32 = 0x4000_0028;
-    #[cfg(target_arch = "riscv64")]
-    const AUDIT_ARCH: u32 = 0xC000_00F3;
-
-    /// `kexec_file_load`: the libc crate has no constant for riscv64, whose
-    /// number is the generic table's.
-    #[cfg(target_arch = "riscv64")]
-    const SYS_KEXEC_FILE_LOAD: libc::c_long = 294;
-    #[cfg(not(target_arch = "riscv64"))]
-    const SYS_KEXEC_FILE_LOAD: libc::c_long = libc::SYS_kexec_file_load;
 
     fn stmt(code: u16, k: u32) -> libc::sock_filter {
         libc::sock_filter { code, jt: 0, jf: 0, k }
@@ -570,41 +476,9 @@ mod linux {
         f.push(stmt(RET, eperm));
         f.push(stmt(RET, libc::SECCOMP_RET_ALLOW));
         let prog = libc::sock_fprog { len: f.len() as u16, filter: f.as_mut_ptr() };
-        if unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const prog) } != 0 {
+        if unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const libc::sock_fprog) } != 0 {
             return Err(format!("seccomp: {}", errno()));
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        /// `EM_*` machine number, with the little-endian bit and, for 64-bit
-        /// ABIs, the 64-bit bit, as `include/uapi/linux/audit.h` builds them.
-        const fn audit_arch(machine: u32, is_64: bool) -> u32 {
-            machine | 0x4000_0000 | if is_64 { 0x8000_0000 } else { 0 }
-        }
-
-        #[test]
-        fn the_audit_arch_of_every_supported_target_follows_the_kernel_header() {
-            assert_eq!(audit_arch(62, true), 0xC000_003E, "x86_64");
-            assert_eq!(audit_arch(183, true), 0xC000_00B7, "aarch64");
-            assert_eq!(audit_arch(40, false), 0x4000_0028, "arm");
-            assert_eq!(audit_arch(243, true), 0xC000_00F3, "riscv64");
-            #[cfg(target_arch = "x86_64")]
-            assert_eq!(AUDIT_ARCH, audit_arch(62, true));
-            #[cfg(target_arch = "aarch64")]
-            assert_eq!(AUDIT_ARCH, audit_arch(183, true));
-            #[cfg(target_arch = "arm")]
-            assert_eq!(AUDIT_ARCH, audit_arch(40, false));
-            #[cfg(target_arch = "riscv64")]
-            assert_eq!(AUDIT_ARCH, audit_arch(243, true));
-        }
-
-        #[test]
-        fn kexec_file_load_is_among_the_denied_calls() {
-            assert!(DENIED.contains(&SYS_KEXEC_FILE_LOAD));
-        }
     }
 }

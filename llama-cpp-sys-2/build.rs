@@ -734,7 +734,8 @@ fn main() {
         // Extract include paths by checking compiler's environment
         // cc crate sets up MSVC environment internally
         let env_include = compiler
-            .get_envs()
+            .env()
+            .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("INCLUDE"))
             .map(|(_, v)| v);
 
@@ -843,10 +844,6 @@ fn main() {
         },
     );
     config.define("LLAMA_CURL", "OFF");
-    // The HTTP client in the common library runs without TLS: the engine never downloads
-    // models itself, and linking OpenSSL into every consumer for code that is never
-    // reached is a cost with no user.
-    config.define("LLAMA_OPENSSL", "OFF");
 
     // Pass CMAKE_ environment variables down to CMake
     for (key, value) in env::vars() {
@@ -907,26 +904,8 @@ fn main() {
         //   https://doc.rust-lang.org/reference/attributes/codegen.html#the-target_feature-attribute
         // GGML config flags have been found by looking at:
         //   llama.cpp/ggml/src/ggml-cpu/CMakeLists.txt
-        // ggml's AVX-512 switch compiles with F, CD, VL, DQ and BW together,
-        // so it is only set for a target that has all five.
-        let has = |f: &str| features.split(',').any(|x| x == f);
-        if ["avx512f", "avx512cd", "avx512vl", "avx512dq", "avx512bw"]
-            .iter()
-            .all(|f| has(f))
-        {
-            config.define("GGML_AVX512", "ON");
-        }
         for feature in features.split(',') {
             match feature {
-                "amx-tile" => {
-                    config.define("GGML_AMX_TILE", "ON");
-                }
-                "amx-int8" => {
-                    config.define("GGML_AMX_INT8", "ON");
-                }
-                "amx-bf16" => {
-                    config.define("GGML_AMX_BF16", "ON");
-                }
                 "avx" => {
                     config.define("GGML_AVX", "ON");
                 }
@@ -1220,9 +1199,6 @@ fn main() {
 
     if cfg!(feature = "rocm") {
         config.define("GGML_HIP", "ON");
-        // The Rust binary links as a position-independent executable; the HIP objects must be
-        // position-independent too, or the linker stops on R_X86_64_32 relocations.
-        config.define("CMAKE_POSITION_INDEPENDENT_CODE", "ON");
     }
 
     if cfg!(feature = "sycl") {
@@ -1272,58 +1248,6 @@ fn main() {
 
     if cfg!(feature = "zdnn") {
         config.define("GGML_ZDNN", "ON");
-    }
-
-    if cfg!(feature = "hexagon") {
-        // Qualcomm Hexagon NPU. ggml-hexagon builds its HTP skeleton
-        // libraries with the Hexagon SDK, found through these two variables.
-        config.define("GGML_HEXAGON", "ON");
-        for var in ["HEXAGON_SDK_ROOT", "HEXAGON_TOOLS_ROOT"] {
-            println!("cargo:rerun-if-env-changed={var}");
-            if let Ok(value) = env::var(var) {
-                config.define(var, value);
-            }
-        }
-        assert!(
-            env::var("HEXAGON_SDK_ROOT").is_ok(),
-            "The `hexagon` feature needs the Qualcomm Hexagon SDK: set HEXAGON_SDK_ROOT to its installation."
-        );
-    }
-
-    if cfg!(feature = "zendnn") {
-        // AMD ZenDNN. With ZENDNN_ROOT unset, CMake downloads and builds it.
-        let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-        assert_eq!(
-            target_arch, "x86_64",
-            "The `zendnn` feature requires an x86_64 target; ZenDNN is unavailable for {target_arch}."
-        );
-        config.define("GGML_ZENDNN", "ON");
-        println!("cargo:rerun-if-env-changed=ZENDNN_ROOT");
-        if let Ok(root) = env::var("ZENDNN_ROOT") {
-            config.define("ZENDNN_ROOT", root);
-        }
-    }
-
-    if cfg!(feature = "et") {
-        // Esperanto ET-SoC. ggml-et reads the platform path from ET_PLATFORM.
-        config.define("GGML_ET", "ON");
-        println!("cargo:rerun-if-env-changed=ET_PLATFORM");
-    }
-
-    if cfg!(feature = "virtgpu") {
-        config.define("GGML_VIRTGPU", "ON");
-    }
-
-    if cfg!(feature = "kleidiai") {
-        // Arm KleidiAI kernels in the CPU backend. CMake fetches the pinned
-        // KleidiAI release and installs its archive beside the ggml ones, so
-        // the link step below picks it up with them.
-        let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-        assert_eq!(
-            target_arch, "aarch64",
-            "The `kleidiai` feature requires an aarch64 target; KleidiAI is unavailable for {target_arch}."
-        );
-        config.define("GGML_CPU_KLEIDIAI", "ON");
     }
 
     if cfg!(feature = "opencl") {
@@ -1465,8 +1389,6 @@ fn main() {
             .include(llama_src.join("ggml/include"))
             .include(llama_src.join("common"))
             .include(llama_src.join("vendor"))
-            // upstream's CMake target sets this for M_PI; the sources no longer define it themselves
-            .define("_USE_MATH_DEFINES", None)
             .flag_if_supported("-std=c++17")
             .flag_if_supported("-Wno-cast-qual")
             .pic(true);
@@ -1485,14 +1407,9 @@ fn main() {
         for entry in glob(mtmd_src.join("**/*.cpp").to_str().unwrap()).unwrap() {
             match entry {
                 Ok(path) => {
-                    // Skip the CLI, deprecation-warning and debug tool programs (each defines
-                    // main, which must not end up in the library archive); we only want the
-                    // library sources
+                    // Skip CLI / deprecation-warning binaries — we only want the library sources
                     let filename = path.file_name().unwrap().to_str().unwrap();
-                    if filename == "mtmd-cli.cpp"
-                        || filename == "deprecation-warning.cpp"
-                        || filename == "mtmd-debug.cpp"
-                    {
+                    if filename == "mtmd-cli.cpp" || filename == "deprecation-warning.cpp" {
                         continue;
                     }
                     mtmd_build.file(&path);
@@ -1644,45 +1561,6 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=hipblas");
     }
 
-    if cfg!(feature = "zendnn") && !build_shared_libs {
-        // ggml-zendnn links ZenDNN and its dependencies as static archives
-        // from the ZenDNN installation: the one CMake built under the build
-        // tree, or ZENDNN_ROOT.
-        let root = env::var("ZENDNN_ROOT").map(PathBuf::from).unwrap_or_else(|_| {
-            out_dir
-                .join("build")
-                .join("_deps")
-                .join("zendnn-prefix")
-                .join("build")
-                .join("install")
-        });
-        for (dir, libs) in [
-            ("zendnnl/lib", &["zendnnl_archive"][..]),
-            ("deps/aoclutils/lib*", &["aoclutils", "au_cpuid"][..]),
-            ("deps/aocldlp/lib", &["aocl-dlp"][..]),
-            ("deps/onednn/lib*", &["dnnl"][..]),
-            ("deps/libxsmm/lib", &["xsmm", "xsmmext", "xsmmnoblas"][..]),
-        ] {
-            let pattern = root.join(dir);
-            let found: Vec<PathBuf> = glob(pattern.to_str().unwrap())
-                .unwrap()
-                .flatten()
-                .filter(|p| p.is_dir())
-                .collect();
-            assert!(
-                !found.is_empty(),
-                "ZenDNN libraries not found at {}; set ZENDNN_ROOT to a ZenDNN installation",
-                pattern.display()
-            );
-            for d in found {
-                println!("cargo:rustc-link-search=native={}", d.display());
-            }
-            for lib in libs {
-                println!("cargo:rustc-link-lib=static={lib}");
-            }
-        }
-    }
-
     if cfg!(feature = "mkl") && !build_shared_libs {
         println!("cargo:rerun-if-env-changed=MKLROOT");
 
@@ -1757,25 +1635,6 @@ fn main() {
                 "cargo:warning=common feature was enabled, but no common library was found in {}",
                 common_lib_dir.display()
             );
-        }
-
-        // The common library's HTTP client code lives in the vendored
-        // cpp-httplib, which the llama.cpp build produces as its own library.
-        // Without linking it, a binary that pulls those objects in fails on
-        // undefined httplib symbols.
-        let httplib_dir = out_dir.join("build").join("vendor").join("cpp-httplib");
-        let mut httplib_dirs = vec![httplib_dir.clone()];
-        let httplib_profile_dir = httplib_dir.join(&profile);
-        if httplib_profile_dir.is_dir() {
-            httplib_dirs.push(httplib_profile_dir);
-        }
-        if library_file_exists(&httplib_dirs, "cpp-httplib", build_shared_libs, &target_os) {
-            for dir in &httplib_dirs {
-                if dir.is_dir() {
-                    println!("cargo:rustc-link-search=native={}", dir.display());
-                }
-            }
-            println!("cargo:rustc-link-lib={llama_libs_kind}=cpp-httplib");
         }
     }
 

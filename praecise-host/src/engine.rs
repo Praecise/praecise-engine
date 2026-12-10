@@ -50,16 +50,14 @@ impl EngineEnv {
     /// An environment for a hosted `backend`: a Python environment at `root`
     /// with the engine's packages installed and [`ADAPTER`] written by
     /// [`install_adapter`], run as `bin/python3 praecise_adapter.py <backend>`.
-    /// The serving engines (vLLM, `SGLang`, TensorRT-LLM) get loopback: their
-    /// workers and collective-communication setup meet on 127.0.0.1 even on
-    /// one device. transformers and `OpenVINO` `GenAI` run in one process and
-    /// get none.
+    /// Every backend but transformers gets loopback: their workers and
+    /// collective-communication setup meet on 127.0.0.1 even on one GPU.
     ///
     /// # Errors
     /// When `backend` is linked, not hosted.
     pub fn adapter(backend: Backend, root: &Path, digest: &str) -> Result<Self> {
         if backend.supports().integration != Integration::Hosted {
-            return Err(Error::Refused(format!("{backend} does not run in a runtime host")));
+            return Err(Error::Refused(format!("{backend} is linked into the process, not hosted")));
         }
         Ok(Self {
             kind: backend.as_str().to_string(),
@@ -67,7 +65,7 @@ impl EngineEnv {
             program: PathBuf::from("bin/python3"),
             args: vec![root.join(ADAPTER_FILE).display().to_string(), backend.as_str().to_string()],
             digest: digest.to_ascii_lowercase(),
-            loopback: !matches!(backend, Backend::Transformers | Backend::OpenVino),
+            loopback: backend != Backend::Transformers,
         })
     }
 
@@ -94,23 +92,12 @@ impl EngineEnv {
                 self.digest
             )));
         }
-        let program = self.root.join(&self.program);
-        let mut read_only = vec![self.root.clone()];
-        // the interpreter may be a link to an installation outside the
-        // environment (a virtual environment's python): that installation is
-        // readable too
-        if let Ok(real) = std::fs::canonicalize(&program)
-            && !real.starts_with(&self.root)
-            && let Some(prefix) = real.parent().and_then(Path::parent)
-        {
-            read_only.push(prefix.to_path_buf());
-        }
         Ok(HostSpec {
             kind: self.kind.clone(),
-            program,
+            program: self.root.join(&self.program),
             args: self.args.iter().map(Into::into).collect(),
             env: vec![("PRAECISE_ENGINE".to_string(), self.kind.clone())],
-            read_only,
+            read_only: vec![self.root.clone()],
             loopback: self.loopback,
         })
     }
@@ -146,9 +133,7 @@ enum Entry {
 /// regular files and links.
 pub fn digest(root: &Path) -> Result<String> {
     let mut entries = Vec::new();
-    let mut files = Vec::new();
-    walk(root, root, &mut entries, &mut files)?;
-    hash_files(&mut entries, &files)?;
+    walk(root, root, &mut entries)?;
     entries.sort();
     let mut h = Sha256::new();
     for (rel, entry) in &entries {
@@ -170,7 +155,7 @@ pub fn digest(root: &Path) -> Result<String> {
     Ok(hex(&h.finalize()))
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<(Vec<u8>, Entry)>, files: &mut Vec<(usize, PathBuf)>) -> Result<()> {
+fn walk(root: &Path, dir: &Path, out: &mut Vec<(Vec<u8>, Entry)>) -> Result<()> {
     for e in std::fs::read_dir(dir)? {
         let e = e?;
         let path = e.path();
@@ -182,43 +167,11 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(Vec<u8>, Entry)>, files: &mut Ve
             out.push((rel, Entry::Link(target)));
         } else if ft.is_dir() {
             out.push((rel, Entry::Dir));
-            walk(root, &path, out, files)?;
+            walk(root, &path, out)?;
         } else if ft.is_file() {
-            // contents are hashed afterwards, several files at once
-            files.push((out.len(), path));
-            out.push((rel, Entry::File { executable: executable(&meta), sha256: [0; 32] }));
+            out.push((rel, Entry::File { executable: executable(&meta), sha256: file_sha256(&path)? }));
         } else {
             return Err(Error::Refused(format!("{} is not a file, directory or link", path.display())));
-        }
-    }
-    Ok(())
-}
-
-/// Hash the files `walk` listed, on up to eight threads, into their entries.
-fn hash_files(entries: &mut [(Vec<u8>, Entry)], files: &[(usize, PathBuf)]) -> Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    type Hashed = Result<Vec<(usize, [u8; 32])>>;
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(8);
-    let next = AtomicUsize::new(0);
-    let results: Vec<Hashed> = std::thread::scope(|s| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(|| {
-                    let mut done = Vec::new();
-                    while let Some((idx, path)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        done.push((*idx, file_sha256(path)?));
-                    }
-                    Ok(done)
-                })
-            })
-            .collect();
-        workers.into_iter().map(|w| w.join().expect("a hashing thread panicked")).collect()
-    });
-    for r in results {
-        for (idx, h) in r? {
-            if let Entry::File { sha256, .. } = &mut entries[idx].1 {
-                *sha256 = h;
-            }
         }
     }
     Ok(())
@@ -269,14 +222,8 @@ mod tests {
         root
     }
 
-    /// Unique within the process. A clock reading alone is not: two tests on
-    /// parallel threads can read the same nanosecond, share a tree, and one
-    /// removes it while the other still reads it.
-    fn rand_suffix() -> String {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        format!("{t}-{n}")
+    fn rand_suffix() -> u128 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     }
 
     #[test]
@@ -330,9 +277,6 @@ mod tests {
         let env = EngineEnv::adapter(Backend::Vllm, root, "AB").unwrap();
         assert!(env.loopback);
         assert!(!EngineEnv::adapter(Backend::Transformers, root, "ab").unwrap().loopback);
-        let openvino = EngineEnv::adapter(Backend::OpenVino, root, "ab").unwrap();
-        assert!(!openvino.loopback);
-        assert_eq!(openvino.args.last().map(String::as_str), Some("openvino"));
         assert_eq!(env.args, vec![root.join(ADAPTER_FILE).display().to_string(), "vllm".to_string()]);
         assert_eq!(env.digest, "ab");
         assert!(EngineEnv::adapter(Backend::LlamaCpp, root, "ab").is_err());

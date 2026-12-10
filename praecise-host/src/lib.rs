@@ -16,26 +16,16 @@
 //! [`Engines`] is the one place an application's models are assigned to
 //! engines: each model is claimed by exactly one engine, in the process or in
 //! a supervised runtime host started from a pinned [`EngineEnv`], within one
-//! GPU memory budget, which [`BudgetManager`] owns and splits between each
-//! backend's resident weights, KV cache, expert cache and headroom.
-//!
-//! [`job`] runs job engines beside them: a fixed program with typed
-//! parameters, input files in and output files and progress out, run once to
-//! completion in a host started from a pinned environment under the same
-//! confinement. The `praecise-job` binary runs one from the command line.
+//! GPU memory budget.
 
-pub mod budget;
 pub mod engine;
 pub mod engines;
-pub mod fit;
 pub mod generation;
 pub mod host;
-pub mod job;
 pub mod sandbox;
 
 pub use engine::EngineEnv;
-pub use budget::BudgetManager;
-pub use engines::{Budget, Claim, EngineStatus, Engines, Health, HostedModel, Usage};
+pub use engines::{Budget, Claim, EngineStatus, Engines, FixedBudget, Health, HostedModel, Usage};
 pub use host::{HostSpec, RuntimeHost};
 
 /// Errors from starting or talking to a runtime host.

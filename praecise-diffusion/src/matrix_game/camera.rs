@@ -3,13 +3,6 @@
 //! camera-to-world matrices, resampled at the latent frames and encoded as
 //! per-pixel Plucker rays folded onto the latent grid.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 /// Units moved per frame along one axis.
 pub const MOVE_STEP: f64 = 12.35;
 /// Units moved per frame along each axis when moving diagonally.
@@ -65,7 +58,7 @@ pub fn next_pose(p: &Pose, keyboard: &[f32], mouse: &[f32]) -> Pose {
         fwd = fwd.signum() * DIAGONAL_STEP;
         right = right.signum() * DIAGONAL_STEP;
     }
-    let r = f64::midpoint(yaw, new_yaw).to_radians();
+    let r = ((yaw + new_yaw) / 2.0).to_radians();
     let (c, sn) = (r.cos(), r.sin());
     #[allow(clippy::cast_possible_truncation)]
     [
@@ -191,7 +184,7 @@ pub fn interpolate(c2ws: &[Mat4], src: &[f64], tgt: &[f64]) -> Vec<Mat4> {
     let mut dets: Vec<f64> = c2ws.iter().map(|m| det3(&rot(m))).collect();
     dets.sort_by(f64::total_cmp);
     let n = dets.len();
-    let median = if n % 2 == 1 { dets[n / 2] } else { f64::midpoint(dets[n / 2 - 1], dets[n / 2]) };
+    let median = if n % 2 == 1 { dets[n / 2] } else { (dets[n / 2 - 1] + dets[n / 2]) / 2.0 };
     let flip = n > 0 && median < 0.0;
     let fl = |r: Mat3| if flip { r.map(|row| [row[0], row[1], -row[2]]) } else { r };
     let quats: Vec<[f64; 4]> = c2ws.iter().map(|m| quat(&fl(rot(m)))).collect();

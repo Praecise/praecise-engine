@@ -1,4 +1,4 @@
-//! `HunyuanImage` 3.0 image side: the parts around the language backbone that turn latents into
+//! HunyuanImage 3.0 image side: the parts around the language backbone that turn latents into
 //! backbone inputs and backbone outputs into a velocity, and the latent decoder.
 //!
 //! The backbone denoises the image inside its own token sequence: every step, the noisy latent
@@ -15,15 +15,6 @@
 //! Weights and the configuration come from the image-side safetensors file written next to the
 //! backbone GGUF by the converter (`<model>.image.safetensors`, original tensor names, the
 //! configuration in the `config` metadata entry).
-
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
 
 use std::path::Path;
 
@@ -553,7 +544,7 @@ impl HunyuanImage3Vae {
         let (files, cfg) = open(path)?;
         let v = &cfg.vae;
         let ch: Vec<u64> = v.block_out_channels.iter().rev().copied().collect();
-        if !ch[0].is_multiple_of(v.latent_channels) {
+        if ch[0] % v.latent_channels != 0 {
             return Err(Error::Config("decoder input width is not a multiple of the latent channels".into()));
         }
         let mut h = Hosts { files: &files, kt: if exact { WType::F32 } else { WType::F16 }, v: Vec::new() };

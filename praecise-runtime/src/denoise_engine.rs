@@ -443,7 +443,6 @@ pub(crate) fn scheduler_loop(
     context_length: u32,
     enable_thinking: bool,
     plan: Plan,
-    slots: usize,
     rx: &Receiver<Queued>,
     shutdown_rx: &Receiver<()>,
 ) -> Result<()> {
@@ -453,6 +452,7 @@ pub(crate) fn scheduler_loop(
     // The conditioning state belongs to the model: one uniform-noise canvas
     // per pass.
     let one_per_pass = matches!(plan, Plan::Noise(_));
+    let slots = crate::batching::max_slots();
     let window = window(context_length);
     let n_ctx = NonZeroU32::new(context_length.max(window)).unwrap_or(NonZeroU32::MIN);
     let mut params = LlamaContextParams::default()
@@ -506,12 +506,6 @@ pub(crate) fn scheduler_loop(
             };
             let used: Vec<i32> = running.iter().map(|r| r.seq_id).collect();
             let seq_id = (0..slots as i32).find(|i| !used.contains(i)).unwrap_or(0);
-            if let Some(job) = queued.score {
-                let _ = job.reply.send(Err(crate::error::Error::Other(format!(
-                    "{model_id} decodes by diffusion; a fixed continuation cannot be scored on it"
-                ))));
-                continue;
-            }
             match admit(&model, &plan, queued.req, enable_thinking, seq_id, window as usize, n_ctx.get() as usize) {
                 Ok(r) => running.push(r),
                 Err((tx, e)) => {

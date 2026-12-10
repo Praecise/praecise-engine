@@ -2,15 +2,6 @@
 //! action token layout with their `(t, h, w, l)` positions on a 10 ms clock,
 //! quantile normalisation of states and actions, and command deltas.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use crate::error::{Error, Result};
 
 /// Video latent channels.
@@ -279,7 +270,7 @@ fn compose_step(cams: &[&Frame], layout: CameraLayout, ch: usize, cw: usize) -> 
             blit(&mut canvas, ch, cw, &resize(cams[0], ch, cw, true), 0, 0);
         }
         CameraLayout::SideBySide => {
-            if cams.len() != 2 || !cw.is_multiple_of(2) {
+            if cams.len() != 2 || cw % 2 != 0 {
                 return Err(Error::Request("side-by-side layout needs two cameras and an even canvas width".into()));
             }
             for (i, cam) in cams.iter().enumerate() {
@@ -509,7 +500,7 @@ mod tests {
             let got = compose_canvas(&cams, CameraLayout::parse(layout).unwrap(), ch, cw).unwrap();
             let want: Vec<f32> = std::fs::read(dir.join(format!("{layout}_canvas.f32")))
                 .unwrap()
-                .as_chunks::<4>().0.iter()
+                .chunks_exact(4)
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect();
             assert_eq!(got.len(), want.len(), "{layout}");

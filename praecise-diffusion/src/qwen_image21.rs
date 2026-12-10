@@ -14,16 +14,6 @@
 //! carry per-head RMS norms and three-axis rotary positions (a frame axis
 //! advanced by text tokens, centred row and column axes inside images).
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    clippy::similar_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 #[cfg(test)]
 mod parity;
 pub mod pipeline;
@@ -263,7 +253,7 @@ fn lin(g: &mut Graph, w: &Weights, name: &str, x: Tn) -> Tn {
     g.linear(w.get(&format!("{name}.weight")), x)
 }
 
-/// Timestep embedding for features `time`, already through `SiLU`.
+/// Timestep embedding for features `time`, already through SiLU.
 fn temb(g: &mut Graph, w: &Weights, time: Tn) -> Tn {
     let t = lin(g, w, "time_text_embed.timestep_embedder.linear_1", time);
     let t = g.silu(t);

@@ -23,12 +23,6 @@
 //! than appended to a growing cache; the memory bound is what keeps that
 //! work constant.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use std::collections::VecDeque;
 
 use crate::error::{Error, Result};
@@ -159,7 +153,7 @@ impl SessionConfig {
     pub fn validate(&self, stride: usize) -> Result<()> {
         let bad = |m: &str| Err(Error::Request(m.into()));
         let s = stride as u32 * 2;
-        if self.width == 0 || self.height == 0 || !self.width.is_multiple_of(s) || !self.height.is_multiple_of(s) {
+        if self.width == 0 || self.height == 0 || self.width % s != 0 || self.height % s != 0 {
             return bad("width and height must be positive multiples of the patch stride");
         }
         if !(self.fps > 0.0 && self.fps.is_finite()) {

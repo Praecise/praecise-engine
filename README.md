@@ -1,21 +1,11 @@
 # Praecise Engine
 
-**A serving engine for language models and other model families, over many backends.**
+**A backend-agnostic inference-acceleration layer for large language models.**
 
-Praecise Engine sits between an application and an inference backend. It drives
-backends (llama.cpp and ds4 today) through one `ModelBackend` trait under one
-memory budget, runs long-context and very large mixture-of-experts models on
-small hardware, answers typed decisions from any instruct model, and attests
-the stages of a split model. Speculative decoding and hardware-aware tuning
-remain part of it. The application does not need to know which backend is
-underneath. **llama.cpp is the first supported backend; ds4 is the second.**
-
-It is as agnostic about silicon as it is about backends. NVIDIA, AMD, Intel,
-Apple, Qualcomm, Arm, Huawei and the rest are each reached by a route that is
-named, built and tested as far as it can be without the device, and none is
-the default. [docs/hardware.md](docs/hardware.md) says what is supported on
-each and how far each claim has been proved;
-[docs/silicon-coverage.md](docs/silicon-coverage.md) is the plan behind it.
+Praecise Engine sits between an application and an inference backend and speeds
+up token generation — through speculative decoding, hardware-aware tuning, and a
+uniform serving surface — without the application needing to know which backend
+is underneath. **llama.cpp is the first supported backend.**
 
 ## Design
 
@@ -29,19 +19,13 @@ each and how far each claim has been proved;
                    │  pluggable backends
      ┌─────────────┴───────────────┐
      ▼                             ▼
-  llama.cpp                vLLM · SGLang · transformers        an inference API
-  linked (FFI)             TensorRT-LLM · OpenVINO GenAI       remote (opt-in)
+  llama.cpp                vLLM · SGLang
+  linked (FFI)             TensorRT-LLM · transformers
                            hosted (confined runtime host)
-     │                             │
-     └──────────────┬──────────────┘
-                    ▼
-   praecise-hardware: which accelerators the machine has,
-   which backend drives each, what a confined engine needs
-   to reach them, and the decode ceiling their memory sets
 ```
 
-Praecise Engine serves models and speeds them up. It is not a fork of any single
-engine. Each backend is an adapter. Optimizations that
+Praecise Engine is the acceleration layer — not a model server on its own, and
+not a fork of any single engine. Each backend is an adapter. Optimizations that
 can be expressed generically live in the engine layer; backend-specific work
 lives in that backend's adapter.
 
@@ -71,52 +55,6 @@ Speculation is worth 1.5–3.5x on structured text and **nothing** on prose. The
 decision of *whether* to speculate is where the value is; see
 [docs/measured-acceptance.md](docs/measured-acceptance.md).
 
-## What the engine is now
-
-Praecise Engine and [praecise-harness](https://github.com/Praecise/praecise-harness)
-are separate: the engine serves models, the harness runs agents. Neither needs
-the other.
-
-- **Backends behind one trait.** `praecise_runtime::model_backend::ModelBackend`
-  is how the engine drives a linked runtime: load into a granted budget,
-  prefill, decode, sample, and load a layer range as a stage. ds4 and llama.cpp
-  implement it ([docs/model-backend.md](docs/model-backend.md)).
-- **Typed decisions from any instruct model.** `praecise_runtime::decide` answers
-  choice, score and yes/no questions about a text in one forward pass, with
-  option probabilities and no generated text, option-order rotation,
-  shared-state prefill and a digest for receipts. Measured on Gemma 4
-  E2B, E4B and 12B on our own 152 questions (CPU, shared host; not a published
-  benchmark). [docs/decide.md](docs/decide.md).
-- **Measured placement.** `praecise_hardware::probe` measures usable memory, SSD
-  and link speed; `praecise_host::fit` says per quant: fits, streams from SSD,
-  or does not fit. [docs/hardware-probe.md](docs/hardware-probe.md).
-- **One budget manager.** `praecise_host::BudgetManager` splits the node's
-  memory into resident weights, KV, headroom and expert cache.
-- **A ds4 backend** for mixture-of-experts models streamed from SSD, through
-  `ds4-sys` ([docs/ds4-backend.md](docs/ds4-backend.md)). Measured on one
-  DGX Spark with the 368 GB Ergo file: long-prompt prefill 30-40 and decode about
-  0.65-1.4 tokens/s (a short prompt prefills at 4.29 tokens/s, which is
-  start-up cost, not the long-prompt rate); a planted word was retrieved at 32,768
-  and 65,536 tokens of context, served at 65,536. Decode near 1 token/s is
-  expected to be set by streaming a 368 GB model from SSD on about 128 GB of
-  memory (not isolated by a measurement); the native expert store is the planned
-  attempt to raise that ceiling. See [docs/ds4-backend.md](docs/ds4-backend.md).
-- **Layer stages** that run a layer range on hidden states, bit-exact against
-  the full model in the measurements so far; not yet registered in a node or
-  run across machines ([docs/stages.md](docs/stages.md)).
-- **Planned, not measured:** a native expert store ([docs/roadmap.md](docs/roadmap.md)).
-
-Feature flags on `praecise-runtime`: `ds4` links ds4 (CPU build); `ds4-cuda`
-adds its CUDA backend and needs `nvcc`; `bundled-llama` builds llama.cpp.
-
-```sh
-cargo build --release -p praecise-runtime --features ds4-cuda
-cargo run --release -p praecise-runtime --features ds4-cuda --example ds4_ask -- \
-    MODEL.gguf --budget-gib 80 --prompt "Hello"
-```
-
-Only one ds4 process runs on a node at a time (it holds a lock file).
-
 ## Selecting a backend
 
 `praecise_runtime::Backend` names the runtimes the engine knows about and
@@ -140,8 +78,6 @@ what acceleration is available at all:
 | SGLang | hosted | no | no |
 | TensorRT-LLM | hosted | no | no |
 | transformers | hosted (CPU or GPU) | no | no |
-| OpenVINO GenAI | hosted (Intel CPU, GPU or NPU) | no | no |
-| an inference API | remote (opt-in) | no — the provider owns the decode loop | no |
 
 A *linked* backend is compiled in, so the engine can propose a draft block,
 verify it, and read per-position logits. A *hosted* backend runs in a runtime
@@ -150,56 +86,9 @@ seam at which to interpose on token-by-token decoding. Speculation against a
 hosted backend is therefore not merely unimplemented — it is impossible by
 construction, and those runtimes do their own instead.
 
-A *remote* backend runs nowhere on this machine: `praecise-remote` asks an
-OpenAI-compatible inference API (Groq, Cerebras, SambaNova or any other) and
-answers in the same types. It is the one route to silicon sold as a service,
-and the one backend whose prompts leave the machine, so it is opt-in twice:
-the application has to depend on the crate, and the operator has to name each
-host in `PRAECISE_REMOTE_ALLOW`. Runtime hosts still have no network.
-
-```rust
-use praecise_remote::{Allow, Provider, Remote};
-
-let groq = Remote::open(Provider::Groq.endpoint(model), &Allow::from_env())?;
-let reply = groq.generate(&messages, &config, |text| { print!("{text}"); true })?;
-```
-
 An unknown backend name is an error listing the valid ones, never a quiet
 fallback: a typo that silently ran on a different runtime would invalidate any
 measurement taken against it, with nothing in the output to show it.
-
-## Any vendor's silicon
-
-A backend is not a vendor. llama.cpp reaches every accelerator a ggml backend
-is built for; vLLM, SGLang and transformers reach whichever one the packages
-of their environment drive; TensorRT-LLM is NVIDIA's and OpenVINO is Intel's.
-The engine asks which is which before it assigns a model:
-
-```rust
-use praecise_runtime::hardware::Machine;
-use praecise_runtime::Backend;
-
-let machine = Machine::from_env_or_detect()?;   // every vendor, read from the OS
-Backend::Vllm.ensure_reaches(&machine)?;        // refuses, naming the backends that do
-```
-
-| Silicon | Linked (ggml feature) | ONNX provider | Hosted |
-|---|---|---|---|
-| NVIDIA GPUs | `cuda`, `vulkan` | TensorRT, CUDA | vLLM, SGLang, TensorRT-LLM, transformers |
-| AMD Radeon, Instinct, Ryzen | `rocm`, `vulkan`; `zendnn` on Zen CPUs | MIGraphX; Vitis AI on the NPU | vLLM, SGLang, transformers |
-| Intel Arc, Xe, Core Ultra NPU, Gaudi | `sycl`, `openvino`, `vulkan` | OpenVINO | vLLM, SGLang, transformers, OpenVINO GenAI |
-| Apple M-series | `metal` | CoreML | none (hosts need Linux) |
-| Qualcomm Adreno, Hexagon | `opencl`, `hexagon` | QNN | none |
-| Arm CPUs, Mali | `kleidiai`, `vulkan` | WebGPU | none |
-| Huawei Ascend | `cann` | CANN | vLLM, SGLang, transformers |
-| Google TPU, AWS Trainium, Moore Threads, Cambricon and others | `musa` for Moore Threads | none | vLLM through the vendor's plugin |
-| Groq, Cerebras, SambaNova | none | none | none; remote, opt-in (`praecise-remote`) |
-
-`praecise-hw` prints the accelerators of the machine it runs on, the build
-features that machine needs, and the route to each device. Only the NVIDIA
-rows have been run on their silicon; the rest are compiled or wired and wait
-for a run on the device. The full table, with what each word means, is
-in [docs/hardware.md](docs/hardware.md).
 
 ## Running several engines: `praecise-host`
 
@@ -211,9 +100,7 @@ it: llama.cpp in its own process, and any hosted backend in a **runtime host**.
   by another engine, or a second host for the same model, is refused with
   `Error::Conflict`. A model is never in memory twice.
 - **One memory budget.** Each claim reserves the model's memory from a `Budget`
-  shared by every engine: the application's own ledger, or a `BudgetManager`,
-  which also splits a backend's share into weights, KV, expert cache and
-  headroom (`docs/model-backend.md`).
+  shared by every engine: the application's own ledger, or a `FixedBudget`.
 - **Confined, not trusted.** A runtime host is a child process the application
   starts by re-running its own executable as the confinement launcher (call
   `praecise_host::sandbox::enter_if_requested()` first thing in `main`). It
@@ -232,16 +119,11 @@ it: llama.cpp in its own process, and any hosted backend in a **runtime host**.
   restarted in the background from the same verified environment, while every
   other engine keeps serving. After three failures in a row it is left stopped
   and reported, until the model is released and served again.
-- **Accelerator or refusal.** On a machine with an accelerator of any
-  vendor, an engine that cannot use it refuses to load rather than falling
-  back to the CPU. A host is given the device nodes of every vendor (NVIDIA,
-  AMD, the kernel's DRM and compute-accelerator classes, Ascend, Neuron and
-  the rest), the vendor runtime directories, and the device-selection
-  variables the operator set.
+- **GPU or refusal.** On a machine with a GPU, an engine that cannot use it
+  refuses to load rather than falling back to the CPU.
 
 The hosted backends are driven through their offline Python engine APIs (vLLM
-`AsyncLLM`, SGLang `Engine`, TensorRT-LLM `LLM`, transformers, OpenVINO GenAI
-`LLMPipeline`) by one adapter,
+`AsyncLLM`, SGLang `Engine`, TensorRT-LLM `LLM`, transformers) by one adapter,
 `praecise-host/adapters/praecise_adapter.py`, which `engine::install_adapter`
 writes into a provisioned environment before it is pinned. No engine opens an
 HTTP server. `praecise_host::generation` maps `GenerationConfig` and
@@ -253,84 +135,6 @@ A kernel that forbids unprivileged user namespaces (for example
 `kernel.apparmor_restrict_unprivileged_userns=1`) refuses the confinement, and
 the error names the setting; grant the application's executable `userns` in
 its AppArmor profile rather than lowering the setting for the whole machine.
-On Ubuntu that is one profile per executable, for example
-`/etc/apparmor.d/praecise-job`:
-
-```
-abi <abi/4.0>,
-include <tunables/global>
-profile praecise-job /opt/praecise/bin/praecise-job flags=(unconfined) {
-  userns,
-}
-```
-
-followed by `apparmor_parser -r /etc/apparmor.d/praecise-job`. Where that is
-not possible an operator may choose `--confinement landlock-only` explicitly:
-the same Landlock ruleset and syscall filter (no internet sockets, no file
-outside the rules), without the namespaces. It is never chosen on its own.
-
-### Job engines
-
-Beside the model engines, `praecise_host::job` runs job engines: a fixed
-program with typed parameters, input files in, output files and progress out,
-run once to completion. A job engine is a pinned environment (the same
-SHA-256 tree digest, checked before every run) and one Python adapter,
-`praecise-host/adapters/praecise_job.py`, compiled into the binary and placed
-read-only beside the run's scratch directory. Every run is confined like a
-model host: no network, the environment, model caches and inputs read-only,
-one scratch directory writable, the GPU device nodes; it is supervised (time
-limit, the whole process tree stopped at the end, the last lines of its error
-output on failure); on a machine with a GPU a program refuses rather than run
-on the CPU. Parameters are checked against each program's declaration (type
-and range) before anything starts, and again by the program.
-
-The programs drive NVIDIA's open simulation systems. They are NVIDIA's own
-products and run on CUDA; the ones built on torch also run on AMD ROCm, which
-presents as `cuda`:
-
-| Program | System | Out |
-|---|---|---|
-| `sionna.radio_map` | Sionna RT | radio_map.npz, radio_map.png |
-| `warp.example` | Warp | the example's USD stage |
-| `newton.example` | Newton | sim.usd |
-| `cosmos.generate` | Cosmos 3 (guardrail forced on) | video.mp4 |
-| `physicsnemo.darcy_fno` | PhysicsNeMo | fno_darcy.pt and its error on unseen fields |
-| `cudaq.ghz`, `cudaq.maxcut` | CUDA-Q | sampled states, the best cut against the optimum |
-| `boltz.predict` | Boltz-2 | structures, confidence, affinity |
-
-Each writes result.json. The `praecise-job` binary runs one:
-
-```
-praecise-job programs                      # the catalogue, with every parameter's type and range
-praecise-job digest /opt/envs/cudaq        # the digest to pin an environment by
-praecise-job run --engines engines.json --program cudaq.ghz --param qubits=24 --out out/
-```
-
-`engines.json` names each engine's environment and pin:
-`{"engines": {"cudaq": {"root": "/opt/envs/cudaq", "digest": "<sha256>",
-"read_only": [...], "env": {...}}}}`. Progress is printed as JSON lines and
-the last line is the result.
-
-## Perception: `praecise-perception`
-
-Video in, per-frame object tracks out, as an open replacement for a
-Metropolis/DeepStream perception pipeline. `praecise-codec` decodes the video
-in process, an ONNX detector from `praecise-onnx` (RF-DETR Nano to Large,
-Apache-2.0, or D-FINE) runs on every frame on the GPU's execution provider,
-and ByteTrack (an independent Rust implementation: Kalman prediction,
-two-stage association with low-score detections, minimum-cost assignment)
-gives every person and vehicle a stable id, box, score and velocity. With an
-image-to-ground homography each track also has a ground position and speed
-in metres. Frames can be written as NVIDIA Metropolis `nv.Frame` protobuf
-messages, the input Halos Safety Core reads.
-
-```
-praecise-track --model rfdetr-medium.onnx --input-size 576 --video in.mp4 --out out/ --nvframe
-```
-
-writes `tracks.json`, `summary.json` (frames per second, time per stage,
-peak memory) and `frames.nvpb` (one `nv.Frame` per frame, each prefixed by its
-length as a varint).
 
 
 ## What the layer provides
@@ -406,51 +210,23 @@ is only as right as its assumptions, and the only test of those is measurement.
 
 ## Crates
 
-- `llama-cpp-sys-2` — low-level FFI; pulls the llama.cpp backend (the Praecise
-  fork, synced with upstream llama.cpp v1.1.1 of 2026-12-04, which adds Qwen4 and its
-  `qwen4` pre-tokenizer on top of 1.1.0 (Inkling 2 and Inkling 2 Mini); that sync is built on the CPU only, and no GPU backend
-  has been compiled against it).
+- `llama-cpp-sys-2` — low-level FFI; pulls the llama.cpp backend.
 - `llama-cpp-2` — safe Rust bindings, including the speculative-decode primitives.
-- `praecise-hardware` — the hardware layer: which accelerators a machine has
-  (every vendor, read from the operating system), which backend drives each,
-  what a confined engine needs to reach them, the memory and bandwidth of the
-  systems worth planning for, and the `praecise-hw` binary. No dependencies.
-- `praecise-runtime` — the backend-agnostic runtime and inference API.
+- `praecise-runtime` — the backend-agnostic acceleration runtime and inference API.
 - `praecise-host` — runtime hosts and the engine set: confined, supervised
-  engines, one per model, within one memory budget; job engines and the
-  `praecise-job` binary.
-- `praecise-remote` — generation on an inference API outside the machine
-  (Groq, Cerebras, SambaNova or any OpenAI-compatible endpoint), in the
-  runtime's types. Opt-in: nothing opens a connection unless the application
-  depends on this crate and the operator permits the host.
-- `praecise-ffi` — the stable C ABI over the runtime's backend-agnostic types
-  (config, result, stop reason, error), for callers in other languages.
-- `praecise-diffusion` — flow-matching image, video, audio and 3D generation on
-  the same ggml backend, device and memory budget as the language-model family.
-- `praecise-provenance` — signed C2PA content credentials embedded in generated
-  PNG, WAV and MP4 files, and their verification.
-- `praecise-train` — the training substrate: the deterministic replayable step,
-  the hash-linked step log, content-hashed checkpoints with lineage, objectives,
-  optimizers and parameter-delta primitives.
+  engines, one per model, within one memory budget.
 - `praecise-codec` — in-process video coding: H.264, H.265 and AV1 decoding
   from MP4 and Matroska/WebM, H.264 and AV1 encoding to MP4 (AV1 also to
   WebM) with an Opus soundtrack. Generated videos are written as MP4.
-- `praecise-perception` — video in, object tracks out: detection on every
-  decoded frame, ByteTrack, `nv.Frame` output; the `praecise-track` binary.
 - `praecise-onnx` — the ONNX model families: speech-to-text, object
   detection, promptable and text-prompted segmentation, image encoders,
   time-series forecasting and text embedding. Sessions register the execution
-  provider the machine's GPU needs (CUDA and TensorRT, MIGraphX, OpenVINO,
-  QNN, CANN, CoreML, or DirectML and WebGPU on any vendor's GPU) and refuse a
-  model they cannot accelerate rather than running it on the CPU. A neural
-  processor is used when the operator asks for it.
+  provider the machine's GPU needs (CUDA/TensorRT, ROCm/MIGraphX, CoreML) and
+  refuse a model they cannot accelerate rather than running it on the CPU.
 - `praecise-moe` — expert-parallel mixture-of-experts execution: expert FFNs
   and gating from safetensors blobs, GGUF block-quantized expert weights, a
-  memory and disk residency cache, and the combine step, on the CPU
-  (AVX-512-VNNI, AVX-VNNI, the Arm dot-product extension), CUDA or any other
-  GPU through wgpu. The `cuda` feature builds for the CUDA toolkit
-  that nvcc reports (12 or 13); `cuda-12` and `cuda-13` pin the version on a
-  build host without a toolkit.
+  memory and disk residency cache, and the combine step, on the CPU, CUDA or
+  any other GPU through wgpu.
 
 ## Consuming Praecise Engine
 
@@ -468,17 +244,10 @@ llama.cpp or a GPU.
 gcloud builds submit --config cloudbuild-test.yaml --project <project> .
 ```
 
-Runs fmt, clippy and the test suite on the hardware layer and the
-backend-agnostic runtime, plus a compile check of the backend-gated code. It
-validates *correctness* on x86 — not an aarch64 artifact, and nothing about
-CUDA kernels or GB10-specific tuning, which need real hardware.
-
-The `silicon-coverage` workflow covers what can be proved about hardware
-without the hardware, on x86-64 and AArch64 Linux, macOS and Windows: the
-hardware layer and the decisions made from it, every ONNX execution provider
-compiled against ONNX Runtime, and the ggml builds that need no vendor SDK
-(ZenDNN, KleidiAI, Metal) linked into a binary. It proves that a route
-builds, not that a device runs.
+Runs fmt, clippy and the test suite on the backend-agnostic runtime, plus a
+compile check of the backend-gated code. It validates *correctness* on x86 — not
+an aarch64 artifact, and nothing about CUDA kernels or GB10-specific tuning,
+which need real hardware.
 
 ## License
 

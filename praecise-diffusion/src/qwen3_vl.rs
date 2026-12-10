@@ -8,16 +8,6 @@
 //! merged patch grid) whose rotary frequencies interleave across the axes;
 //! text tokens share one position on all three axes.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    clippy::similar_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -188,7 +178,7 @@ impl Qwen3VlConfig {
         let (q, kv) = (t.num_attention_heads * hd, t.num_key_value_heads * hd);
         let f = WType::F32;
         // 8-bit blocks hold 32 columns; narrower rows stay float32.
-        let q8 = |cols: u64| if linear == WType::Q8_0 && !cols.is_multiple_of(32) { f } else { linear };
+        let q8 = |cols: u64| if linear == WType::Q8_0 && cols % 32 != 0 { f } else { linear };
         let mut s = vec![WeightSpec::new(format!("{TEXT}.embed_tokens.weight"), &[t.vocab_size, d], embed)];
         for i in 0..t.num_hidden_layers {
             let p = format!("{TEXT}.layers.{i}");

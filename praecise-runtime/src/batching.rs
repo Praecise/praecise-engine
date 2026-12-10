@@ -36,10 +36,7 @@
 //! [`BatchEngine::export_sequence`] returns the positions its slot gained since
 //! the previous export as an encoded [`KvBlob`](crate::KvBlob) (the attention
 //! cells, and on a model with recurrent layers the recurrent state at the last
-//! position). Each sequence keeps its cache in a KV stream of its own, which
-//! cannot copy a position range out, so every blob's payload holds the whole
-//! sequence read from that stream, while its token list names only the new
-//! positions; a destination of any slot count applies it. Then [`BatchEngine::detach_sequence`] exports the final delta and
+//! position), and [`BatchEngine::detach_sequence`] exports the final delta and
 //! takes the sequence out of the engine. [`BatchEngine::resume`] rebuilds it in
 //! a free slot of the destination from the chain of blobs and continues
 //! decoding from the token it had sampled last.
@@ -73,7 +70,7 @@ use crate::prefix_cache::{
 };
 use crate::result::{ChatMessage, InferenceResult, StopReason};
 use crate::stream::{ReplyFormat, StopStream};
-use crate::toploc::{InferenceCommitment, StepRecord, TopKEntry};
+use crate::toploc::{InferenceCommitment, StepRecord};
 use llama_cpp_2::context::params::LlamaContextType;
 use llama_cpp_2::speculative::{MtpSpeculativeParams, SpeculativeBatch};
 
@@ -97,12 +94,25 @@ const MAX_SLOTS_DEFAULT: usize = 32;
 ///   streams, so the head drafts up to two.
 /// * DFlash2 block drafter, 7 drafted: 32.8, 67.4, 102.5. Long accepted blocks
 ///   keep paying at sixteen, so a block drafter drafts at every width.
+/// * Prompt lookup, 6 drafted, on replies that reuse their prompt (~65%
+///   acceptance): 27.3, 27.0, 27.5 against 10.4, 22.1, 32.6 at 1, 4 and 8
+///   streams when drafting at every width. Free drafts pay while a step is
+///   bound by reading the weights and stop paying past four streams, so lookup
+///   drafts for up to four.
 pub fn spec_max_active(spec_type: i32) -> usize {
     std::env::var("BATCH_SPEC_MAX_ACTIVE")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(if spec_type == 0 { 2 } else { usize::MAX })
+        .unwrap_or(match spec_type {
+            BatchSpeculation::MTP_HEAD => 2,
+            BatchSpeculation::PROMPT_LOOKUP => 4,
+            _ => usize::MAX,
+        })
 }
+
+/// Longest wait between prompt-lookup drafts of a sequence whose drafts keep
+/// missing: `1 << LOOKUP_MAX_BACKOFF_SHIFT` steps.
+const LOOKUP_MAX_BACKOFF_SHIFT: u8 = 3;
 
 /// Sequence slots, overridable with `BATCH_MAX_SLOTS`.
 ///
@@ -110,10 +120,6 @@ pub fn spec_max_active(spec_type: i32) -> usize {
 /// fewer slots buy back per-request context. The host's admission layer must
 /// not advertise more concurrency than this — a request is only ever admitted
 /// into one of these slots, so `n_seq_max` is the true concurrent capacity.
-///
-/// This is the process default, read once. An engine spawned with
-/// [`BatchEngine::spawn_with_limits`] has its own; [`BatchEngine::slots`] is
-/// what any one engine runs with.
 pub fn max_slots() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -142,106 +148,16 @@ fn physical_batch() -> usize {
     })
 }
 
-/// The limits one batch engine runs under.
-///
-/// [`BatchLimits::from_env`] (also the [`Default`]) reads what every engine of
-/// the process read before limits could be given per engine: the `BATCH_*`
-/// environment, else the built-in defaults. Engines spawned without limits
-/// keep that behaviour; [`BatchEngine::spawn_with_limits`] gives one engine
-/// its own.
-///
-/// Built from [`BatchLimits::from_env`] or [`Default`] and the `with_*`
-/// methods, so a limit added later does not break a caller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct BatchLimits {
-    /// Most sequence slots (`n_seq_max`), at least one; memory may fit fewer
-    /// (see [`BatchEngine::slots`]). It also bounds the requests waiting for
-    /// a slot. `BATCH_MAX_SLOTS`, else 32.
-    pub max_slots: usize,
-    /// `n_batch` and `n_ubatch` of one decode, at least 32; the compute buffer
-    /// scales with it. `BATCH_PHYSICAL_BATCH`, else 2048.
-    pub physical_batch: usize,
-    /// Most prompt checkpoints per slot (0 turns them off); memory may allow
-    /// fewer. `BATCH_PROMPT_CHECKPOINTS`, else the prefix cache's default.
-    pub prompt_checkpoints: usize,
-    /// Bytes prompt checkpoints may take across every slot; `None` measures
-    /// the host. `BATCH_CHECKPOINT_MEMORY`.
-    pub checkpoint_memory: Option<u64>,
-    /// Bytes the KV cache may take, which sets how many slots fit; `None`
-    /// measures the device. `BATCH_KV_MEMORY`.
-    pub kv_memory: Option<u64>,
-}
-
-impl BatchLimits {
-    /// The limits from the `BATCH_*` environment, else the defaults.
-    #[must_use]
-    pub fn from_env() -> Self {
-        let env = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
-        Self {
-            max_slots: max_slots(),
-            physical_batch: physical_batch(),
-            prompt_checkpoints: checkpoint_cap(),
-            checkpoint_memory: env("BATCH_CHECKPOINT_MEMORY"),
-            kv_memory: env("BATCH_KV_MEMORY"),
-        }
-    }
-
-    /// These limits with `max_slots` slots at most.
-    #[must_use]
-    pub fn with_max_slots(mut self, max_slots: usize) -> Self {
-        self.max_slots = max_slots;
-        self
-    }
-
-    /// These limits with a physical batch of `physical_batch`.
-    #[must_use]
-    pub fn with_physical_batch(mut self, physical_batch: usize) -> Self {
-        self.physical_batch = physical_batch;
-        self
-    }
-
-    /// These limits with at most `prompt_checkpoints` checkpoints per slot.
-    #[must_use]
-    pub fn with_prompt_checkpoints(mut self, prompt_checkpoints: usize) -> Self {
-        self.prompt_checkpoints = prompt_checkpoints;
-        self
-    }
-
-    /// These limits with `bytes` for prompt checkpoints, or the host's
-    /// measure for `None`.
-    #[must_use]
-    pub fn with_checkpoint_memory(mut self, bytes: Option<u64>) -> Self {
-        self.checkpoint_memory = bytes;
-        self
-    }
-
-    /// These limits with `bytes` for the KV cache, or the device's measure
-    /// for `None`.
-    #[must_use]
-    pub fn with_kv_memory(mut self, bytes: Option<u64>) -> Self {
-        self.kv_memory = bytes;
-        self
-    }
-
-    /// Bring every value into the range the engine accepts.
-    fn checked(mut self) -> Self {
-        self.max_slots = self.max_slots.max(1);
-        self.physical_batch = self.physical_batch.max(32);
-        self
-    }
-}
-
-impl Default for BatchLimits {
-    fn default() -> Self {
-        Self::from_env()
-    }
-}
-
-/// Prompt tokens one slot may contribute to a single batch. Bounding the
-/// per-slot share lets several prefills advance together instead of one long
-/// prompt consuming every step's spare capacity until it is done.
+/// Prompt tokens a prefill step decodes at most. A prompt is decoded in chunks
+/// that end at multiples of this many positions, one sequence per step, so the
+/// same prompt is always split the same way whatever else the engine serves.
 const PREFILL_CHUNK: usize = 512;
+
+/// Sequences a decode step extends at most. The kernels for a few rows (the
+/// vector kernels) and for many (the matrix kernels) sum in different orders,
+/// so a step never holds more rows than the vector kernels take, and a
+/// sequence's tokens are computed the same way however many others decode.
+const DECODE_GROUP: usize = 8;
 
 /// How long the scheduler parks waiting for the first request before looping to
 /// re-check the shutdown signal. Bounds shutdown latency when idle without
@@ -340,34 +256,6 @@ pub struct SequenceResume {
 pub(crate) struct Queued {
     pub(crate) req: BatchRequest,
     pub(crate) ticket: Option<u64>,
-    /// Set for a request that scores a fixed continuation instead of
-    /// generating.
-    pub(crate) score: Option<ScoreJob>,
-    /// An export of the ticket's sequence asked for with the request, pending
-    /// from its admission (see [`BatchEngine::submit_exporting`]).
-    pub(crate) export: Option<tokio::sync::oneshot::Sender<Result<Vec<u8>>>>,
-}
-
-/// The top-k logits at each position of a fixed continuation, one row per
-/// continuation token, from the logits that would have sampled it.
-pub type ScoreRows = Vec<Vec<TopKEntry>>;
-
-/// A continuation to score, and where its rows go.
-pub(crate) struct ScoreJob {
-    continuation: Vec<LlamaToken>,
-    k: usize,
-    pub(crate) reply: tokio::sync::oneshot::Sender<Result<ScoreRows>>,
-    /// Held so the request's own result channel stays open: a closed one
-    /// reads as a client that has gone.
-    _result_rx: tokio::sync::oneshot::Receiver<Result<InferenceResult>>,
-}
-
-/// A sequence scoring a continuation: rows are taken during its prefill.
-struct Scoring {
-    /// The prompt position whose logits score the first continuation token.
-    from: usize,
-    rows: ScoreRows,
-    job: ScoreJob,
 }
 
 /// Where an export's answer goes.
@@ -400,8 +288,6 @@ struct PendingExport {
 /// Migration requests, served by the scheduler between decode steps.
 enum Control {
     Export(PendingExport),
-    /// End the ticket's sequence at the next token boundary with what it has.
-    Yield(u64),
     Resume(Box<SequenceResume>, u64),
 }
 
@@ -428,13 +314,11 @@ struct EngineInner {
     /// The served model's chat template.
     chat_template: Option<crate::chat_format::ChatTemplateSource>,
     next_ticket: std::sync::atomic::AtomicU64,
-    /// Requests that may wait for a slot: the engine's slot limit.
-    queue_cap: usize,
-    /// The model's vocabulary size, to check token ids a caller passes.
-    n_vocab: i32,
     /// Sequences this engine serves at once: [`max_slots`] at most, fewer when
     /// that many whole contexts do not fit (see [`fit_slots`]).
     slots: Arc<std::sync::atomic::AtomicUsize>,
+    /// What the scheduler reports about speculation.
+    speculation: Arc<std::sync::Mutex<SpeculationReport>>,
 }
 
 /// Speculative decoding for the batch engine.
@@ -444,18 +328,90 @@ struct EngineInner {
 /// its own sampler agrees with. On a model whose decode is bound by memory
 /// bandwidth, verifying a few tokens costs little more than decoding one, so
 /// the accepted drafts are close to free.
+///
+/// The sampler walks the verified rows in order and draws once per token it
+/// emits, exactly as plain decoding does, so greedy and seeded sampling give
+/// the tokens plain decoding gives provided the backend computes a row's
+/// logits to the same bits whether the row is decoded alone or inside a block.
+/// `tests/speculative_matches_plain.rs` checks that precondition and the
+/// outputs. The CPU's repacked weight layouts break it: their multi-row kernel
+/// rounds differently from the one-row kernel, so a model served with exact
+/// speculation on the CPU loads without them.
 pub struct BatchSpeculation {
-    /// 0 drafts with the target's own MTP head, 1 with a DFlash block-diffusion
-    /// drafter.
+    /// How drafts are made: [`Self::MTP_HEAD`], [`Self::DFLASH`],
+    /// [`Self::DSPARK`] or [`Self::PROMPT_LOOKUP`].
     pub spec_type: i32,
-    /// Most tokens a sequence drafts in one step, used as given. The batch
-    /// engine does not apply [`SpecPolicy::moe_max_draft`](crate::SpecPolicy)
-    /// to a mixture-of-experts model: that cap was measured with a separate
-    /// generic drafter, which this engine does not run, and neither drafter it
-    /// does run (the MTP head, the block drafter) has been measured on one.
+    /// Most tokens a sequence drafts in one step.
     pub n_max: u8,
     /// A separately shipped drafter. `None` drafts with the target model.
     pub draft_model: Option<LlamaModel>,
+}
+
+impl BatchSpeculation {
+    /// Draft with the target's own multi-token-prediction head.
+    pub const MTP_HEAD: i32 = 0;
+    /// Draft with a DFlash block-diffusion drafter.
+    pub const DFLASH: i32 = 1;
+    /// Draft with a DSpark drafter.
+    pub const DSPARK: i32 = 2;
+    /// Draft from the sequence's own earlier tokens (see
+    /// [`crate::prompt_lookup`]). Needs no drafter and no draft context, so it
+    /// serves any text model at no memory cost.
+    pub const PROMPT_LOOKUP: i32 = 3;
+    /// Prompt lookup with one token of every block replaced and short blocks
+    /// padded with wrong tokens. Only for checking that drafts never change
+    /// what is generated.
+    #[doc(hidden)]
+    pub const CORRUPTED_LOOKUP: i32 = 99;
+
+    /// Prompt-lookup drafting of up to `n_max` tokens per step.
+    pub fn prompt_lookup(n_max: u8) -> Self {
+        Self { spec_type: Self::PROMPT_LOOKUP, n_max, draft_model: None }
+    }
+
+    /// The name logged and reported for a drafting method.
+    pub fn method_name(spec_type: i32) -> &'static str {
+        match spec_type {
+            Self::MTP_HEAD => "mtp-head",
+            Self::DFLASH => "dflash",
+            Self::DSPARK => "dspark",
+            Self::PROMPT_LOOKUP => "prompt-lookup",
+            Self::CORRUPTED_LOOKUP => "corrupted-lookup",
+            _ => "unknown",
+        }
+    }
+}
+
+/// Whether an engine speculates, and how well its drafts are doing.
+///
+/// Read with [`BatchEngine::speculation`]. An engine that was asked to
+/// speculate and could not says why here as well as in its log, so a caller
+/// never mistakes plain decoding for speculation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpeculationReport {
+    /// The drafting method in use, `None` when the engine decodes plainly.
+    pub method: Option<&'static str>,
+    /// Most tokens a sequence drafts in one step.
+    pub n_max: u8,
+    /// Why the engine is not speculating: not asked to, or the reason the
+    /// requested method could not start or stopped.
+    pub off_reason: Option<String>,
+    /// Tokens drafted and sent for verification since the engine started.
+    pub drafted: u64,
+    /// Drafted tokens the target's sampler agreed with.
+    pub accepted: u64,
+    /// Sequence steps that verified a non-empty draft.
+    pub verify_steps: u64,
+}
+
+impl SpeculationReport {
+    /// The reason reported while the engine is still starting.
+    pub const STARTING: &'static str = "engine starting";
+
+    /// Accepted over drafted, when anything was drafted.
+    pub fn acceptance_rate(&self) -> Option<f64> {
+        (self.drafted > 0).then(|| self.accepted as f64 / self.drafted as f64)
+    }
 }
 
 impl BatchEngine {
@@ -471,7 +427,7 @@ impl BatchEngine {
         context_length: u32,
         enable_thinking: bool,
     ) -> Result<Self> {
-        Self::spawn_inner(model_id, model, backend, context_length, enable_thinking, None, None, None, BatchLimits::default())
+        Self::spawn_inner(model_id, model, backend, context_length, enable_thinking, None, None, None)
     }
 
     /// Spawn an engine that can export its running sequences to, and resume
@@ -504,40 +460,6 @@ impl BatchEngine {
             projector,
             speculation,
             Some(fingerprint),
-            BatchLimits::default(),
-        )
-    }
-
-    /// Spawn an engine under limits of its own instead of the process's
-    /// `BATCH_*` environment; otherwise as [`spawn`](Self::spawn), with the
-    /// multimodal projector, speculation and migration of the other spawns
-    /// when given. Several engines of one process can each have their own slot
-    /// count, physical batch and checkpoint budget.
-    ///
-    /// # Errors
-    /// As [`spawn_with_migration`](Self::spawn_with_migration).
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_with_limits(
-        model_id: String,
-        model: LlamaModel,
-        backend: Arc<LlamaBackend>,
-        context_length: u32,
-        enable_thinking: bool,
-        projector: Option<Projector>,
-        speculation: Option<BatchSpeculation>,
-        migration: Option<ModelFingerprint>,
-        limits: BatchLimits,
-    ) -> Result<Self> {
-        Self::spawn_inner(
-            model_id,
-            model,
-            backend,
-            context_length,
-            enable_thinking,
-            projector,
-            speculation,
-            migration,
-            limits,
         )
     }
 
@@ -556,7 +478,23 @@ impl BatchEngine {
         enable_thinking: bool,
         projector: Option<MtmdContext>,
     ) -> Result<Self> {
-        Self::spawn_inner(model_id, model, backend, context_length, enable_thinking, projector, None, None, BatchLimits::default())
+        Self::spawn_inner(model_id, model, backend, context_length, enable_thinking, projector, None, None)
+    }
+
+    /// [`spawn`](Self::spawn), drafting and verifying speculatively on every
+    /// text sequence. The output is what plain decoding gives: drafts only
+    /// decide how many tokens one decode step commits. Whether speculation is
+    /// on, and why not when it is off, is reported by
+    /// [`speculation`](Self::speculation).
+    pub fn spawn_with_speculation(
+        model_id: String,
+        model: LlamaModel,
+        backend: Arc<LlamaBackend>,
+        context_length: u32,
+        enable_thinking: bool,
+        speculation: Option<BatchSpeculation>,
+    ) -> Result<Self> {
+        Self::spawn_inner(model_id, model, backend, context_length, enable_thinking, None, speculation, None)
     }
 
     /// [`spawn_with_projector`](Self::spawn_with_projector), drafting and
@@ -571,7 +509,7 @@ impl BatchEngine {
         projector: Option<MtmdContext>,
         speculation: Option<BatchSpeculation>,
     ) -> Result<Self> {
-        Self::spawn_inner(model_id, model, backend, context_length, enable_thinking, projector, speculation, None, BatchLimits::default())
+        Self::spawn_inner(model_id, model, backend, context_length, enable_thinking, projector, speculation, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -584,15 +522,13 @@ impl BatchEngine {
         projector: Option<Projector>,
         speculation: Option<BatchSpeculation>,
         migration: Option<ModelFingerprint>,
-        limits: BatchLimits,
     ) -> Result<Self> {
-        let limits = limits.checked();
         // This engine generates text a token at a time from a causal cache.
         // A model that does something else is refused here, with the reason,
         // rather than served into garbage or a decode error on every request.
         let traits = memory_traits(&model, swa_full());
         if traits.diffusion {
-            return Self::spawn_denoising(model_id, model, backend, context_length, enable_thinking, projector, limits);
+            return Self::spawn_denoising(model_id, model, backend, context_length, enable_thinking, projector);
         }
         if traits.reuse() == Reuse::None {
             return Err(Error::Other(format!(
@@ -610,39 +546,42 @@ impl BatchEngine {
         // bytes, so a queue without a bound is memory without a bound. One
         // slot's worth of requests may wait behind the running ones; past
         // that, `submit` refuses and the caller's admission holds or sheds.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(limits.max_slots);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(max_slots());
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
         let (control_tx, control_rx) = std::sync::mpsc::channel::<Control>();
 
         // Read before the model moves onto the scheduler thread. A model
         // without a template still serves raw prompts.
         let chat_template = crate::chat_format::ChatTemplateSource::from_model(&model).ok();
-        let n_vocab = model.n_vocab();
         let model_id_thread = model_id.clone();
-        // An encoder-decoder model runs one sequence whatever the limit (see
-        // the scheduler), and says so from the start.
-        let initial = if traits.reuse() == Reuse::EncoderOutput { 1 } else { limits.max_slots };
-        let slots = Arc::new(std::sync::atomic::AtomicUsize::new(initial));
+        let slots = Arc::new(std::sync::atomic::AtomicUsize::new(max_slots()));
         let slots_thread = slots.clone();
+        // Until the scheduler has set up its contexts it cannot say whether it
+        // speculates; it replaces this before serving the first request.
+        let speculation_report = Arc::new(std::sync::Mutex::new(SpeculationReport {
+            off_reason: Some(SpeculationReport::STARTING.into()),
+            ..Default::default()
+        }));
+        let speculation_thread = speculation_report.clone();
         let handle = std::thread::Builder::new()
             .name(format!("batch-{}", model_id))
             .spawn(move || {
-                if let Err(e) = scheduler_loop(SchedulerParams {
-                    model_id: &model_id_thread,
+                if let Err(e) = scheduler_loop(
+                    &model_id_thread,
                     model,
-                    backend: &backend,
+                    &backend,
                     context_length,
                     enable_thinking,
                     projector,
                     speculation,
                     traits,
                     migration,
-                    limits,
-                    slots_out: &slots_thread,
-                    rx: &rx,
-                    control_rx: &control_rx,
-                    shutdown_rx: &shutdown_rx,
-                }) {
+                    &slots_thread,
+                    &speculation_thread,
+                    &rx,
+                    &control_rx,
+                    &shutdown_rx,
+                ) {
                     warn!(
                         "batch engine for {} exited with error: {}",
                         model_id_thread, e
@@ -662,9 +601,8 @@ impl BatchEngine {
                 migration_refusal: None,
                 chat_template,
                 next_ticket: std::sync::atomic::AtomicU64::new(1),
-                queue_cap: limits.max_slots,
-                n_vocab,
                 slots,
+                speculation: speculation_report,
             }),
         })
     }
@@ -680,7 +618,6 @@ impl BatchEngine {
         context_length: u32,
         enable_thinking: bool,
         projector: Option<Projector>,
-        limits: BatchLimits,
     ) -> Result<Self> {
         if projector.is_some() {
             return Err(Error::Other(format!(
@@ -689,11 +626,10 @@ impl BatchEngine {
         }
         let plan = crate::denoise_engine::plan_for(&model)
             .map_err(|e| Error::Other(format!("{model_id} cannot be served: {e}")))?;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(limits.max_slots);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(max_slots());
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
         let (control_tx, _control_rx) = std::sync::mpsc::channel::<Control>();
         let chat_template = crate::chat_format::ChatTemplateSource::from_model(&model).ok();
-        let n_vocab = model.n_vocab();
         let model_id_thread = model_id.clone();
         let handle = std::thread::Builder::new()
             .name(format!("denoise-{model_id}"))
@@ -705,7 +641,6 @@ impl BatchEngine {
                     context_length,
                     enable_thinking,
                     plan,
-                    limits.max_slots,
                     &rx,
                     &shutdown_rx,
                 ) {
@@ -724,9 +659,11 @@ impl BatchEngine {
                 migration_refusal: Some("it decodes by diffusion and holds no causal cache to move"),
                 chat_template,
                 next_ticket: std::sync::atomic::AtomicU64::new(1),
-                queue_cap: limits.max_slots,
-                n_vocab,
-                slots: Arc::new(std::sync::atomic::AtomicUsize::new(limits.max_slots)),
+                slots: Arc::new(std::sync::atomic::AtomicUsize::new(max_slots())),
+                speculation: Arc::new(std::sync::Mutex::new(SpeculationReport {
+                    off_reason: Some("it decodes by diffusion".into()),
+                    ..Default::default()
+                })),
             }),
         })
     }
@@ -738,113 +675,21 @@ impl BatchEngine {
     /// queued behind the running ones, the request is refused with
     /// [`Error::QueueFull`] for the caller to hold or shed.
     pub fn submit(&self, req: BatchRequest) -> Result<()> {
-        self.enqueue(Queued { req, ticket: None, score: None, export: None })
+        self.enqueue(Queued { req, ticket: None })
     }
 
     /// [`submit`](Self::submit), returning a ticket that names the sequence
     /// for [`export_sequence`](Self::export_sequence) and
     /// [`detach_sequence`](Self::detach_sequence).
     ///
-    /// A ticket also names the request for
-    /// [`yield_sequence`](Self::yield_sequence), on any engine; exporting it
-    /// needs an engine spawned with migration.
-    ///
     /// # Errors
-    /// As [`submit`](Self::submit).
+    /// As [`submit`](Self::submit), and when the engine was not spawned with
+    /// [`spawn_with_migration`](Self::spawn_with_migration).
     pub fn submit_tracked(&self, req: BatchRequest) -> Result<SequenceTicket> {
-        let ticket = self.new_ticket();
-        self.enqueue(Queued { req, ticket: Some(ticket), score: None, export: None })?;
-        Ok(SequenceTicket(ticket))
-    }
-
-    /// [`submit_tracked`](Self::submit_tracked) and
-    /// [`export_sequence`](Self::export_sequence) in one message: the export
-    /// travels with the request, so it is pending from the moment the request
-    /// is admitted. A separate `export_sequence` can arrive after a short
-    /// request has already finished (one whose first sampled token ends it
-    /// finishes in the step that ends its prefill) and is then refused; this
-    /// one is answered as `export_sequence` describes, with the prompt's
-    /// positions, from the finished sequence if need be. The checkpoint of a
-    /// conversation is therefore a request of its history with `max_tokens: 1`
-    /// submitted this way.
-    ///
-    /// A request refused at admission, or asked to yield before its prompt is
-    /// in, has no positions to export: the export is refused, and the
-    /// request's own result carries the reason.
-    ///
-    /// # Errors
-    /// Immediately when the engine cannot migrate or its queue is full;
-    /// through the receiver as [`export_sequence`](Self::export_sequence).
-    pub fn submit_exporting(
-        &self,
-        req: BatchRequest,
-    ) -> Result<(SequenceTicket, tokio::sync::oneshot::Receiver<Result<Vec<u8>>>)> {
         self.migration()?;
         let ticket = self.new_ticket();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.enqueue(Queued { req, ticket: Some(ticket), score: None, export: Some(tx) })?;
-        Ok((SequenceTicket(ticket), rx))
-    }
-
-    /// Ask the ticket's request to give up its slot. At the next token
-    /// boundary decoding stops and the request's `result_tx` receives an
-    /// [`InferenceResult`] of the tokens generated so far, with
-    /// [`StopReason::Preempted`] and, when it recorded one, a commitment
-    /// covering exactly those tokens; the slot is then free. A request still
-    /// waiting for a slot yields as soon as it is admitted, and one inside its
-    /// prompt yields before generating: both return an empty result. A
-    /// ticket that names nothing any more is ignored. An export asked for
-    /// before the yield is answered from the yielded sequence.
-    ///
-    /// # Errors
-    /// When the engine has stopped, or is a denoising engine, which does not
-    /// yield.
-    pub fn yield_sequence(&self, ticket: SequenceTicket) -> Result<()> {
-        self.send_control(Control::Yield(ticket.0))
-    }
-
-    /// Score a fixed continuation of `prompt`: one prefill of the prompt and
-    /// the continuation in one slot, and for each continuation token the
-    /// top-`k` logits of the position before it, the row a commitment records
-    /// for that token. Nothing is sampled. The prompt is rendered as a
-    /// generating request's would be, so a chat prompt scores against the same
-    /// tokens the provider decoded after. Positions of the continuation are
-    /// always decoded, never taken from a slot's cache.
-    ///
-    /// # Errors
-    /// Immediately for an empty continuation, a `k` of zero, or a full queue;
-    /// through the receiver when the prompt cannot be rendered, prompt and
-    /// continuation do not fit the context, or the model is encoder-decoder
-    /// or decodes by diffusion.
-    pub fn score_continuation(
-        &self,
-        prompt: BatchPrompt,
-        continuation: &[i32],
-        k: usize,
-    ) -> Result<tokio::sync::oneshot::Receiver<Result<ScoreRows>>> {
-        if continuation.is_empty() || k == 0 {
-            return Err(Error::Other("scoring needs a continuation of at least one token and k of at least 1".into()));
-        }
-        // An id outside the vocabulary would fail the whole decode step, and
-        // with it every other sequence in that step.
-        if let Some(bad) = continuation.iter().find(|&&t| t < 0 || t >= self.inner.n_vocab) {
-            return Err(Error::Other(format!(
-                "continuation token {bad} is outside the vocabulary of {} tokens",
-                self.inner.n_vocab
-            )));
-        }
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        let req = BatchRequest {
-            prompt,
-            config: GenerationConfig { temperature: 0.0, max_tokens: 1, commitment_k: None, ..GenerationConfig::default() },
-            token_tx: None,
-            result_tx,
-            media: Vec::new(),
-        };
-        let continuation = continuation.iter().map(|&t| LlamaToken(t)).collect();
-        self.enqueue(Queued { req, ticket: None, score: Some(ScoreJob { continuation, k, reply, _result_rx: result_rx }), export: None })?;
-        Ok(rx)
+        self.enqueue(Queued { req, ticket: Some(ticket) })?;
+        Ok(SequenceTicket(ticket))
     }
 
     /// Export the positions the ticket's sequence gained since its previous
@@ -853,18 +698,10 @@ impl BatchEngine {
     /// boundary where the sequence is exportable (see the module docs), and
     /// the other slots are not paused beyond the copy.
     ///
-    /// An export of a request still waiting for a slot waits with it. Asked
-    /// for right after [`submit_tracked`](Self::submit_tracked), the first blob
-    /// holds exactly the prompt: it is taken once the prompt is in, and when
-    /// the first sampled token ends the request, it is taken from the finished
-    /// sequence before its slot is freed. A request with `max_tokens: 1` is
-    /// therefore a prefill whose prompt is exported.
-    ///
     /// # Errors
     /// Immediately when the engine cannot migrate; through the receiver when
-    /// no running or waiting sequence holds the ticket (it finished, failed or
-    /// was detached before the export reached the engine), when it holds media
-    /// positions, or when the backend refuses.
+    /// no running sequence holds the ticket (it finished, failed or was
+    /// detached), when it holds media positions, or when the backend refuses.
     pub fn export_sequence(
         &self,
         ticket: SequenceTicket,
@@ -927,10 +764,6 @@ impl BatchEngine {
 
     fn control(&self, c: Control) -> Result<()> {
         self.migration()?;
-        self.send_control(c)
-    }
-
-    fn send_control(&self, c: Control) -> Result<()> {
         self.inner.control.send(c).map_err(|_| {
             Error::Other(format!("batch engine for {} is no longer running", self.inner.model_id))
         })
@@ -940,8 +773,8 @@ impl BatchEngine {
         self.tx.try_send(q).map_err(|e| match e {
             TrySendError::Full(_) => Error::QueueFull {
                 model_id: self.inner.model_id.clone(),
-                waiting: self.inner.queue_cap,
-                max: self.inner.queue_cap,
+                waiting: max_slots(),
+                max: max_slots(),
             },
             TrySendError::Disconnected(_) => {
                 Error::Other(format!("batch engine for {} is no longer running", self.inner.model_id))
@@ -966,6 +799,13 @@ impl BatchEngine {
     /// [`fit_slots`]); a request beyond them is refused as a full queue.
     pub fn slots(&self) -> usize {
         self.inner.slots.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether this engine speculates, with which method, and how many of its
+    /// drafts were accepted. When it was asked to speculate and does not, the
+    /// report says why.
+    pub fn speculation(&self) -> SpeculationReport {
+        self.inner.speculation.lock().map(|r| r.clone()).unwrap_or_default()
     }
 
     /// Signal the scheduler to stop and join its thread. In-flight requests
@@ -1005,14 +845,29 @@ struct CachedPrefix {
     checkpoints: CheckpointStore<llama_cpp_2::SeqState>,
     /// Whose prompt filled this cache.
     namespace: Namespace,
+    /// Positions at the start of `ids` that were prefilled as prompt, as
+    /// opposed to generated one token at a time.
+    prompt_len: usize,
     /// Scheduler tick of the last request served from this slot, for
     /// evicting the least recently used idle prefix first.
     last_used: u64,
 }
 
 impl CachedPrefix {
+    /// How much of a prompt sharing `shared` positions with this cache can be
+    /// served from it: only positions prefilled as prompt, and only whole
+    /// PREFILL_CHUNK chunks of them. A request prefilled from there on is cut
+    /// into the same chunks as one prefilled from zero, so it decodes the same
+    /// tokens with or without the cache. Positions that were generated one at a
+    /// time hold values a prompt chunk computes differently, and are prefilled
+    /// again.
+    fn reusable(&self, shared: usize) -> usize {
+        shared.min(self.prompt_len) / PREFILL_CHUNK * PREFILL_CHUNK
+    }
+
     /// The slot's KV was dropped: nothing it recorded describes the cache now.
     fn forget(&mut self) {
+        self.prompt_len = 0;
         self.ids.clear();
         self.spans.clear();
         self.checkpoints.clear();
@@ -1020,6 +875,7 @@ impl CachedPrefix {
 
     /// Keep only the first `n` identity positions (and what describes them).
     fn truncate(&mut self, n: usize) {
+        self.prompt_len = self.prompt_len.min(n);
         self.ids.truncate(n);
         self.spans.retain(|s| s.at + s.len <= n);
         self.checkpoints.truncate_after(n);
@@ -1123,12 +979,7 @@ struct StateSizes {
 /// slot again. Measured rather than derived from metadata: the layouts differ
 /// by architecture (gated delta nets, Mamba, RWKV, sliding windows), and the
 /// context already knows what it allocated.
-fn measure_state_sizes(
-    ctx: &mut llama_cpp_2::context::LlamaContext,
-    model: &LlamaModel,
-    kind: Reuse,
-    physical_batch: usize,
-) -> StateSizes {
+fn measure_state_sizes(ctx: &mut llama_cpp_2::context::LlamaContext, model: &LlamaModel, kind: Reuse) -> StateSizes {
     use llama_cpp_2::LlamaStateSeqFlags;
     let mut sizes = [(0u64, 0u64); 2];
     let mut batch = LlamaBatch::new(1, 1);
@@ -1147,7 +998,7 @@ fn measure_state_sizes(
     let checkpoint = match kind {
         // The window holds up to `n_swa` positions plus one batch in flight.
         Reuse::Window { n_swa } => {
-            partial1 + (u64::from(n_swa) + physical_batch as u64).saturating_mul(partial2.saturating_sub(partial1))
+            partial1 + (u64::from(n_swa) + physical_batch() as u64).saturating_mul(partial2.saturating_sub(partial1))
         }
         _ => partial2,
     };
@@ -1167,11 +1018,11 @@ fn measure_state_sizes(
 /// context. On a discrete GPU the KV cache lives in device memory and
 /// checkpoints do not compete with it.
 ///
-/// Both are read from the backend's device list at load. Either can be set:
-/// `memory` (the engine's [`BatchLimits::checkpoint_memory`]) is the bytes
-/// checkpoints may use across every slot, and `BATCH_UNIFIED_MEMORY` (1 or 0) says whether they
+/// Both are read from the backend's device list at load. An operator can
+/// override either: `BATCH_CHECKPOINT_MEMORY` is the bytes checkpoints may use
+/// across every slot, and `BATCH_UNIFIED_MEMORY` (1 or 0) says whether they
 /// share memory with the KV cache.
-fn host_checkpoint_budget(checkpoint_bytes: u64, slots: usize, memory: Option<u64>) -> (CheckpointBudget, bool) {
+fn host_checkpoint_budget(checkpoint_bytes: u64, slots: usize) -> (CheckpointBudget, bool) {
     use llama_cpp_2::LlamaBackendDeviceType as Kind;
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
     let devices = llama_cpp_2::list_llama_ggml_backend_devices();
@@ -1193,7 +1044,7 @@ fn host_checkpoint_budget(checkpoint_bytes: u64, slots: usize, memory: Option<u6
         },
         |v| v != 0,
     );
-    let budget = match memory {
+    let budget = match env("BATCH_CHECKPOINT_MEMORY") {
         Some(bytes) => crate::prefix_cache::budget_of(bytes, slots, checkpoint_bytes),
         None => crate::prefix_cache::checkpoint_budget(free, total, slots, checkpoint_bytes),
     };
@@ -1216,10 +1067,9 @@ fn fit_slots(
     context_length: std::num::NonZeroU32,
     swa_full: bool,
     kind: Reuse,
-    limits: &BatchLimits,
 ) -> usize {
     use llama_cpp_2::LlamaBackendDeviceType as Kind;
-    let wanted = limits.max_slots;
+    let wanted = max_slots();
     let probe = LlamaContextParams::default()
         .with_n_ctx(std::num::NonZeroU32::new(256))
         .with_n_seq_max(1)
@@ -1239,10 +1089,13 @@ fn fit_slots(
         let _ = ctx.clear_kv_cache_seq(Some(0), None, None);
         b
     };
-    let per_token = measure_state_sizes(&mut ctx, model, kind, limits.physical_batch).kv_per_token;
+    let per_token = measure_state_sizes(&mut ctx, model, kind).kv_per_token;
     drop(ctx);
     let per_slot = base.saturating_add(per_token.saturating_mul(u64::from(context_length.get())));
-    let budget = limits.kv_memory.unwrap_or_else(|| {
+    let budget = std::env::var("BATCH_KV_MEMORY")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| {
             let devices = llama_cpp_2::list_llama_ggml_backend_devices();
             let host = devices.iter().find(|d| d.device_type == Kind::Cpu);
             let host_free = host.map_or(0, |d| d.memory_free as u64);
@@ -1258,7 +1111,7 @@ fn fit_slots(
                 _ => cgroup_available().map_or(host_free, |c| c.min(host_free)) / 2,
             }
         });
-    let fit = budget.checked_div(per_slot).map_or(wanted, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    let fit = if per_slot == 0 { wanted } else { usize::try_from(budget / per_slot).unwrap_or(usize::MAX) };
     let slots = fit.clamp(1, wanted);
     info!(
         "batch engine for {}: {} bytes of KV per slot of {} tokens, {} bytes for KV: {} of {} slots",
@@ -1350,6 +1203,11 @@ struct Sequence {
     multimodal: bool,
     /// Whether the drafter has been started on this sequence, so it drafts.
     speculate: bool,
+    /// Prompt lookup: steps left before this sequence drafts again, after
+    /// blocks of which nothing was accepted.
+    lookup_wait: u16,
+    /// Prompt lookup: blocks in a row of which nothing was accepted.
+    lookup_misses: u8,
     /// Tokens spent inside the reasoning block so far.
     reasoning_tokens: u32,
     /// Reasoning tokens allowed before the block is closed for the model.
@@ -1372,10 +1230,6 @@ struct Sequence {
     /// layers. The rollback selects an earlier recurrent snapshot that only the
     /// next decode applies, so until then the state cannot be copied.
     rollback_pending: bool,
-    /// Set when this sequence scores a fixed continuation.
-    score: Option<Scoring>,
-    /// The caller asked this sequence to yield its slot.
-    preempted: bool,
 }
 
 impl Sequence {
@@ -1388,47 +1242,6 @@ impl Sequence {
             && self.forced.is_empty()
             && !self.rollback_pending
             && self.n_past as usize == self.resident.len()
-    }
-
-    /// Whether a sequence that has just finished can still be exported: the
-    /// prompt is in, the cache holds exactly `resident`, and no recurrent
-    /// rollback is waiting on a decode that will not come. Its last sampled
-    /// token, the one that ended it, never reached the cache.
-    fn exportable_at_end(&self) -> bool {
-        self.pending_prompt.is_none() && !self.rollback_pending && self.n_past as usize == self.resident.len()
-    }
-
-    /// Append a continuation to score to the staged prompt. Returns the
-    /// prompt position whose logits score its first token, which is as far as
-    /// the slot's cache may be reused; the job back, with the reason, when it
-    /// cannot be scored.
-    fn start_scoring(&mut self, job: ScoreJob, ctx_size: i32) -> std::result::Result<usize, (ScoreJob, String)> {
-        // Media positions are not tokens: the rows would not line up with the
-        // continuation's positions.
-        if self.multimodal || !self.media_spans.is_empty() {
-            return Err((job, "a prompt holding media cannot be scored".into()));
-        }
-        let Some(prompt) = self.pending_prompt.as_mut() else {
-            return Err((job, "the prompt was not staged".into()));
-        };
-        let Some(from) = prompt.len().checked_sub(1) else {
-            return Err((job, "empty prompt".into()));
-        };
-        if prompt.len() + job.continuation.len() >= ctx_size as usize {
-            return Err((job, format!("prompt and continuation do not fit the context window {ctx_size}")));
-        }
-        prompt.extend_from_slice(&job.continuation);
-        self.prompt_ids.extend(job.continuation.iter().map(|t| crate::prefix_cache::text_id(t.0)));
-        self.input_tokens += job.continuation.len() as u32;
-        self.max_pos = ctx_size.min(self.input_tokens as i32 + 1);
-        self.score = Some(Scoring { from, rows: Vec::with_capacity(job.continuation.len()), job });
-        Ok(from)
-    }
-
-    /// Export the positions gained since this sequence's previous export.
-    fn export_delta(&mut self, ctx: &mut llama_cpp_2::context::LlamaContext, fp: ModelFingerprint, scratch: i32) -> Result<Vec<u8>> {
-        let seq_id = self.seq_id;
-        self.exporter.get_or_insert_with(|| SequenceExport::new(fp, seq_id, scratch)).export(ctx, &self.resident)
     }
 
     /// Close this sequence's stream for a handoff and tell its caller.
@@ -1496,7 +1309,7 @@ impl CommitmentLog {
     }
 
     fn finish(self, prompt_tokens: u32) -> Option<InferenceCommitment> {
-        (!self.incomplete && !self.steps.is_empty()).then_some(InferenceCommitment {
+        (!self.incomplete && !self.steps.is_empty()).then(|| InferenceCommitment {
             k: self.k as u8,
             prompt_tokens,
             steps: self.steps,
@@ -1850,9 +1663,7 @@ impl Sequence {
         // A stop sequence outranks the position ceiling, which outranks
         // end-of-generation: the sequence is what halted decoding, and the
         // trimmed text alone cannot tell the caller which of the three it was.
-        let stop_reason = if self.preempted {
-            StopReason::Preempted
-        } else if self.stream.hit_stop() {
+        let stop_reason = if self.stream.hit_stop() {
             StopReason::StopSequence
         } else if self.input_tokens as i32 + self.output_tokens as i32 >= self.max_pos {
             StopReason::Length
@@ -1902,9 +1713,6 @@ impl Sequence {
     }
 
     fn fail(&mut self, err: Error) {
-        if let Some(sc) = self.score.take() {
-            let _ = sc.job.reply.send(Err(Error::Other(err.to_string())));
-        }
         if let Some(result_tx) = self.result_tx.take() {
             let _ = result_tx.send(Err(err));
         }
@@ -1919,39 +1727,28 @@ fn build_sampler(config: &GenerationConfig, n_vocab: i32) -> LlamaSampler {
     crate::sampling::build_sampler_chain(config, n_vocab)
 }
 
-/// What the scheduler thread of one batch engine owns or borrows.
-struct SchedulerParams<'a> {
-    model_id: &'a str,
+#[allow(clippy::too_many_lines)]
+fn scheduler_loop(
+    model_id: &str,
     model: LlamaModel,
-    backend: &'a LlamaBackend,
+    backend: &LlamaBackend,
     context_length: u32,
     enable_thinking: bool,
     projector: Option<Projector>,
     speculation: Option<BatchSpeculation>,
     traits: MemoryTraits,
     migration: Option<ModelFingerprint>,
-    limits: BatchLimits,
-    slots_out: &'a std::sync::atomic::AtomicUsize,
-    rx: &'a Receiver<Queued>,
-    control_rx: &'a Receiver<Control>,
-    shutdown_rx: &'a Receiver<()>,
-}
-
-#[allow(clippy::too_many_lines)]
-fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
-    let SchedulerParams { model_id, model, backend, context_length, enable_thinking, projector, speculation, traits, migration, limits, slots_out, rx, control_rx, shutdown_rx } = params;
+    slots_out: &std::sync::atomic::AtomicUsize,
+    spec_out: &std::sync::Mutex<SpeculationReport>,
+    rx: &Receiver<Queued>,
+    control_rx: &Receiver<Control>,
+    shutdown_rx: &Receiver<()>,
+) -> Result<()> {
     use std::num::NonZeroU32;
 
     let kind = traits.reuse();
     let context_length = NonZeroU32::new(context_length).unwrap_or(NonZeroU32::new(8192).unwrap());
-    // An encoder-decoder model decodes one request at a time, and it must have
-    // one KV stream: with a stream per sequence the backend splits each batch
-    // into equal sequence sets, which its cross-attention asserts against.
-    let n_slots = if kind == Reuse::EncoderOutput {
-        1
-    } else {
-        fit_slots(model_id, &model, backend, context_length, traits.swa_full, kind, &limits)
-    };
+    let n_slots = fit_slots(model_id, &model, backend, context_length, traits.swa_full, kind);
     slots_out.store(n_slots, std::sync::atomic::Ordering::Release);
     // An engine that moves sequences stages copies through one sequence id
     // past the slots, which no request ever decodes into.
@@ -1978,8 +1775,8 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
             // always occupies the same cells.
             .with_kv_unified(false)
             .with_swa_full(traits.swa_full)
-            .with_n_batch(limits.physical_batch as u32)
-            .with_n_ubatch(limits.physical_batch as u32);
+            .with_n_batch(physical_batch() as u32)
+            .with_n_ubatch(physical_batch() as u32);
         // Rejected drafts are rolled back out of the target's KV. A model whose
         // layers carry recurrent state cannot rewind by position, so it keeps this
         // many snapshots per sequence to roll back to.
@@ -1995,10 +1792,10 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
 
     // What prefix reuse costs and affords on this model and this host.
     let mut per_slot = 0;
-    if kind.needs_checkpoints() && limits.prompt_checkpoints > 0 {
-        let sizes = measure_state_sizes(&mut ctx, &model, kind, limits.physical_batch);
-        let (budget, unified) = host_checkpoint_budget(sizes.checkpoint, n_slots, limits.checkpoint_memory);
-        per_slot = budget.per_slot.min(limits.prompt_checkpoints);
+    if kind.needs_checkpoints() && checkpoint_cap() > 0 {
+        let sizes = measure_state_sizes(&mut ctx, &model, kind);
+        let (budget, unified) = host_checkpoint_budget(sizes.checkpoint, n_slots);
+        per_slot = budget.per_slot.min(checkpoint_cap());
         info!(
             "batch engine for {}: {:?} memory, {} checkpoints per slot of {} bytes each ({} bytes budgeted{})",
             model_id,
@@ -2032,15 +1829,24 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
         Some(s) => (s.draft_model, Some(s.spec_type), s.n_max),
         None => (None, None, 0),
     };
+    // Prompt lookup drafts from each sequence's own tokens: no draft context.
+    let corrupt_drafts = spec_type == Some(BatchSpeculation::CORRUPTED_LOOKUP);
+    let lookup = (spec_type == Some(BatchSpeculation::PROMPT_LOOKUP) || corrupt_drafts) && spec_n_max > 0;
+    let n_vocab = model.n_vocab().max(1);
+    let mut spec_off: Option<String> = match spec_type {
+        None => Some("not requested".into()),
+        Some(_) if spec_n_max == 0 => Some("requested with no drafted tokens per step".into()),
+        Some(_) => None,
+    };
     let mut draft_ctx = match spec_type {
-        Some(kind) if spec_n_max > 0 => {
+        Some(kind) if spec_n_max > 0 && !lookup => {
             let drafter: &LlamaModel = draft_model.as_ref().unwrap_or(&model);
             let mut params = LlamaContextParams::default()
                 .with_n_ctx(Some(context_length))
                 .with_n_seq_max(n_slots as u32)
                 .with_kv_unified(true)
-                .with_n_batch(limits.physical_batch as u32)
-                .with_n_ubatch(limits.physical_batch as u32);
+                .with_n_batch(physical_batch() as u32)
+                .with_n_ubatch(physical_batch() as u32);
             if kind == 0 {
                 // The MTP head is a graph over the target's weights, built only
                 // for an MTP-typed context.
@@ -2050,6 +1856,7 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
                 Ok(c) => Some(c),
                 Err(e) => {
                     warn!("batch engine for {}: no draft context ({}), serving without speculation", model_id, e);
+                    spec_off = Some(format!("no draft context: {e}"));
                     None
                 }
             }
@@ -2082,6 +1889,7 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
                 }
                 Err(e) => {
                     warn!("batch engine for {}: speculation unavailable ({}), serving without it", model_id, e);
+                    spec_off = Some(format!("speculation unavailable: {e}"));
                     None
                 }
             }
@@ -2091,6 +1899,32 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
     if spec.is_none() {
         draft_ctx = None;
     }
+    if lookup {
+        info!(
+            "batch engine for {}: speculative decoding on (prompt lookup, up to {} drafted tokens per sequence)",
+            model_id, spec_n_max
+        );
+    } else if let (Some(kind), Some(reason)) = (spec_type, spec_off.as_ref()) {
+        warn!(
+            "batch engine for {}: {} speculation requested but off: {}",
+            model_id,
+            BatchSpeculation::method_name(kind),
+            reason
+        );
+    }
+    let spec_on = lookup || spec.is_some();
+    if let Ok(mut r) = spec_out.lock() {
+        *r = SpeculationReport {
+            method: spec_type.filter(|_| spec_on).map(BatchSpeculation::method_name),
+            n_max: if spec_on { spec_n_max } else { 0 },
+            off_reason: if spec_on { None } else { spec_off.clone() },
+            ..Default::default()
+        };
+    }
+    // Draft counters, published to the report once per step that verified any.
+    let mut spec_drafted: u64 = 0;
+    let mut spec_accepted: u64 = 0;
+    let mut spec_steps: u64 = 0;
 
     // Slots: None == free.
     let mut slots: Vec<Option<Sequence>> = (0..n_slots).map(|_| None).collect();
@@ -2105,16 +1939,16 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
     // Exports waiting for their sequence to reach a step boundary it can be
     // copied at, and sequences waiting for a slot to be rebuilt in.
     let mut exports: Vec<PendingExport> = Vec::new();
-    // Yields asked for since the last step boundary, and yields of requests
-    // still waiting for a slot, applied when they are admitted.
-    let mut yields: Vec<u64> = Vec::new();
-    let mut queued_yields: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut resumes: std::collections::VecDeque<(Box<SequenceResume>, u64)> = std::collections::VecDeque::new();
     // The encoder input whose output the context currently holds.
     let mut encoded: Option<(Namespace, Vec<LlamaToken>)> = None;
     // Counts admissions, for least-recently-used eviction.
     let mut tick: u64 = 0;
-    let mut batch = LlamaBatch::new(limits.physical_batch, n_slots as i32);
+    let mut batch = LlamaBatch::new(physical_batch(), n_slots as i32);
+
+    // Counts steps: alternates prefill and decode steps and rotates which
+    // sequences a step serves first.
+    let mut turn: usize = 0;
 
     loop {
         if shutdown_rx.try_recv().is_ok() {
@@ -2142,10 +1976,10 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
         // both streaming and non-streaming cancellation. Matches the consumer's
         // verified scheduler.
         for slot_idx in 0..slots.len() {
-            let client_gone = slots[slot_idx].as_ref().is_some_and(|s| {
-                s.result_tx.as_ref().is_some_and(tokio::sync::oneshot::Sender::is_closed)
-                    || s.score.as_ref().is_some_and(|sc| sc.job.reply.is_closed())
-            });
+            let client_gone = slots[slot_idx]
+                .as_ref()
+                .and_then(|s| s.result_tx.as_ref())
+                .is_some_and(tokio::sync::oneshot::Sender::is_closed);
             if client_gone && let Some(seq) = slots[slot_idx].take() {
                 let _ = ctx.clear_kv_cache_seq(Some(seq.seq_id as u32), None, None);
                 draft_seq_rm(&mut draft_ctx, seq.seq_id, None);
@@ -2164,44 +1998,11 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
             match c {
                 Control::Export(e) => exports.push(e),
                 Control::Resume(r, ticket) => resumes.push_back((r, ticket)),
-                Control::Yield(ticket) => yields.push(ticket),
             }
         }
         if let Some(fp) = migration {
-            serve_exports(
-                &mut ctx,
-                &mut draft_ctx,
-                &mut slots,
-                &mut cached,
-                &mut exports,
-                rx,
-                &mut waiting,
-                &resumes,
-                limits.max_slots,
-                fp,
-                scratch,
-            );
+            serve_exports(&mut ctx, &mut draft_ctx, &mut slots, &mut cached, &mut exports, fp, scratch);
         }
-
-        // Yields: a running sequence ends here, between two steps, with what
-        // it has; a waiting one as soon as it is admitted. Only a ticket known
-        // to be waiting is remembered, and its entry goes when it is admitted
-        // or refused; with the waiting list full the yield is tried again at
-        // the next boundary, and a ticket that names nothing is dropped.
-        for ticket in std::mem::take(&mut yields) {
-            if let Some(seq) = slots.iter_mut().flatten().find(|s| s.ticket == Some(ticket)) {
-                seq.preempted = true;
-                continue;
-            }
-            match ticket_place(ticket, rx, &mut waiting, &resumes, limits.max_slots) {
-                Place::Waiting | Place::Resume => {
-                    queued_yields.insert(ticket);
-                }
-                Place::Perhaps => yields.push(ticket),
-                Place::Gone => {}
-            }
-        }
-        end_preempted(&mut ctx, &mut draft_ctx, &mut slots, &mut cached, policy.kind, &mut exports, migration, scratch, &mut draining);
 
         // An encoder-decoder model decodes one request at a time.
         let capacity = if policy.kind == Reuse::EncoderOutput { 1 } else { slots.len() };
@@ -2213,11 +2014,6 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
                 let Some((resume, ticket)) = resumes.pop_front() else { break };
                 tick += 1;
                 admit_resume(&model, &mut ctx, &mut draft_ctx, ctx_size, &mut slots, &mut cached, fp, scratch, *resume, ticket, tick);
-                if queued_yields.remove(&ticket)
-                    && let Some(seq) = slots.iter_mut().flatten().find(|s| s.ticket == Some(ticket))
-                {
-                    seq.preempted = true;
-                }
             }
         }
         let active = slots.iter().filter(|s| s.is_some()).count();
@@ -2234,51 +2030,20 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
         }
         // Fill any remaining free slots without blocking.
         while slots.iter().filter(|s| s.is_some()).count() < capacity {
-            let Queued { req, ticket, score, export } = match waiting.pop_front() {
+            let Queued { req, ticket } = match waiting.pop_front() {
                 Some(q) => q,
                 None => match rx.try_recv() {
                     Ok(q) => q,
                     Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                 },
             };
-            // An export that came with the request is pending from here on: it
-            // is answered at the first exportable step boundary or at the
-            // sequence's end. A request refused at admission, or yielded before
-            // its prompt is in, leaves it to be refused as a ticket that no
-            // running sequence holds; the reason goes to the request's result.
-            if let (Some(tx), Some(t)) = (export, ticket) {
-                exports.push(PendingExport { ticket: t, reply: ExportReply::Delta(tx) });
-            }
             tick += 1;
             if policy.kind == Reuse::EncoderOutput {
-                if let Some(job) = score {
-                    let _ = job.reply.send(Err(Error::Other(format!(
-                        "{model_id} is encoder-decoder; a fixed continuation cannot be scored on the batch engine"
-                    ))));
-                    continue;
-                }
-                let yielded = ticket.is_some_and(|t| queued_yields.remove(&t));
-                admit_encoder_decoder(
-                    &model,
-                    &mut ctx,
-                    ctx_size,
-                    &mut slots,
-                    &mut cached,
-                    req,
-                    enable_thinking,
-                    &mut encoded,
-                    limits.physical_batch,
-                );
-                // One slot: a sequence without a ticket is the one just admitted.
-                if let Some(seq) = slots.iter_mut().flatten().find(|s| s.ticket.is_none()) {
-                    seq.ticket = ticket;
-                    seq.preempted = yielded;
-                }
+                admit_encoder_decoder(&model, &mut ctx, ctx_size, &mut slots, &mut cached, req, enable_thinking, &mut encoded);
                 continue;
             }
-            if let Some(mut r) = admit(
+            if let Some(r) = admit(
                 &model,
-                model_id,
                 ctx_size,
                 &mut slots,
                 &mut cached,
@@ -2291,37 +2056,11 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
                 cached[reuse_slot].last_used = tick;
                 if let Some(seq) = slots[reuse_slot].as_mut() {
                     seq.ticket = ticket;
-                    seq.preempted = ticket.is_some_and(|t| queued_yields.remove(&t));
-                }
-                if let Some(job) = score {
-                    match slots[reuse_slot].as_mut().map(|seq| seq.start_scoring(job, ctx_size)) {
-                        Some(Ok(from)) => r.shared = r.shared.min(from),
-                        Some(Err((job, why))) => {
-                            slots[reuse_slot] = None;
-                            let _ = job.reply.send(Err(Error::Inference(why)));
-                            continue;
-                        }
-                        None => {}
-                    }
                 }
                 let held = apply_prefix_reuse(&mut ctx, &mut slots, &mut cached, &policy, r);
                 draft_seq_rm(&mut draft_ctx, reuse_slot as i32, Some(held as u32));
-            } else {
-                // Refused at admission: a yield waiting for it has nothing
-                // left to end.
-                if let Some(t) = ticket {
-                    queued_yields.remove(&t);
-                }
-                if let Some(job) = score {
-                    // An empty or unrenderable prompt, one past the context:
-                    // the reason went to the request's own result, which
-                    // nobody reads for a score.
-                    let _ = job.reply.send(Err(Error::Inference("the prompt could not be admitted for scoring".into())));
-                }
             }
         }
-
-        end_preempted(&mut ctx, &mut draft_ctx, &mut slots, &mut cached, policy.kind, &mut exports, migration, scratch, &mut draining);
 
         // Media prefill, at most one chunk per step. A media chunk is encoded
         // and its embeddings decoded for that one sequence on the shared
@@ -2346,7 +2085,30 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
             );
         }
 
-        // Draft for every sequence that is generating. The drafter writes its
+        // A step either decodes one prompt chunk of one sequence or extends up
+        // to DECODE_GROUP generating sequences, never both: mixed in one batch,
+        // the batch is split into equal shares per sequence, and a prompt would
+        // be cut differently depending on what decodes beside it.
+        turn = turn.wrapping_add(1);
+        let order: Vec<usize> = (0..slots.len()).map(|k| (k + turn) % slots.len()).collect();
+        let any_prefill = slots.iter().flatten().any(|s| s.pending_prompt.is_some());
+        let any_extend = slots.iter().flatten().any(|s| s.pending_token.is_some());
+        let prefill_step = any_prefill && (!any_extend || turn % 2 == 0);
+        let mut extend_set: Vec<usize> = if prefill_step {
+            Vec::new()
+        } else {
+            order
+                .iter()
+                .copied()
+                .filter(|&i| slots[i].as_ref().is_some_and(|s| s.pending_token.is_some()))
+                .take(DECODE_GROUP)
+                .collect()
+        };
+        // In slot order, so consecutive steps over the same sequences build the
+        // same batch and the backend reuses its compute graph.
+        extend_set.sort_unstable();
+
+        // Draft for every sequence this step extends. The drafter writes its
         // block into the draft context, which is then trimmed back to what the
         // target holds before the verify batch reaches it.
         let mut drafts: Vec<Vec<LlamaToken>> = vec![Vec::new(); slots.len()];
@@ -2355,9 +2117,53 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
             .flatten()
             .filter(|s| s.pending_token.is_some())
             .count();
+        // A step holds at most DECODE_GROUP rows, drafted ones included, so a
+        // verified row is computed by the same kernels as a decoded one.
+        let mut rows_left = DECODE_GROUP.saturating_sub(extend_set.len()) as i32;
+        if lookup && generating <= spec_max_active(BatchSpeculation::PROMPT_LOOKUP) {
+            for &slot_idx in &extend_set {
+                let Some(seq) = slots[slot_idx].as_mut() else {
+                    continue;
+                };
+                let Some(id_last) = seq.pending_token else {
+                    continue;
+                };
+                if seq.multimodal || !seq.forced.is_empty() {
+                    continue;
+                }
+                // A sequence whose drafts keep missing is writing text that
+                // does not repeat; it waits longer before drafting again, so
+                // its verify rows stop costing the other sequences. Alone, a
+                // verify row costs next to nothing, so it always drafts.
+                // Corrupted drafts always draft, to exercise every rejection.
+                if seq.lookup_wait > 0 && generating > 1 && !corrupt_drafts {
+                    seq.lookup_wait -= 1;
+                    continue;
+                }
+                let room = seq.max_pos - seq.n_past - 1;
+                let n = i32::from(spec_n_max).min(room).min(rows_left);
+                if n <= 0 {
+                    continue;
+                }
+                // The pending token ends the history it drafts from; it is
+                // taken back off before the extension below adds it for real.
+                seq.resident.push(id_last);
+                drafts[slot_idx] = crate::prompt_lookup::draft(&seq.resident, n as usize);
+                seq.resident.pop();
+                if corrupt_drafts {
+                    let block = &mut drafts[slot_idx];
+                    while block.len() < n as usize {
+                        block.push(LlamaToken((id_last.0 + 1 + block.len() as i32) % n_vocab));
+                    }
+                    let at = seq.n_past as usize % block.len();
+                    block[at] = LlamaToken((block[at].0 + 1) % n_vocab);
+                }
+                rows_left -= drafts[slot_idx].len() as i32;
+            }
+        }
         if let Some(sp) = spec.as_mut().filter(|_| generating <= spec_max_active(spec_type.unwrap_or(0))) {
             let mut asked = false;
-            for seq in slots.iter().flatten() {
+            for seq in extend_set.iter().filter_map(|&i| slots[i].as_ref()) {
                 let Some(id_last) = seq.pending_token else {
                     continue;
                 };
@@ -2367,16 +2173,17 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
                 }
                 // Leave room for the pending token and stay under the ceiling.
                 let room = seq.max_pos - seq.n_past - 1;
-                let n = i32::from(spec_n_max).min(room);
+                let n = i32::from(spec_n_max).min(room).min(rows_left);
                 if n > 0 && sp.request(seq.seq_id, n, seq.n_past, id_last, &seq.resident).is_ok() {
                     asked = true;
+                    rows_left -= n;
                 }
             }
             if asked {
                 match sp.draft() {
                     Ok(()) => {
-                        for (slot_idx, maybe_seq) in slots.iter().enumerate() {
-                            if let Some(seq) = maybe_seq
+                        for &slot_idx in &extend_set {
+                            if let Some(seq) = slots[slot_idx].as_ref()
                                 && seq.speculate
                                 && seq.pending_token.is_some()
                             {
@@ -2394,14 +2201,11 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
         // back to the slot that owns it.
         batch.clear();
         let mut logits_slot: Vec<(i32, usize)> = Vec::with_capacity(n_slots);
-        // Rows a scoring sequence takes from this step, in position order.
-        let mut score_rows: Vec<(i32, usize)> = Vec::new();
         let mut step: Vec<StepRow> = Vec::new();
 
-        // Extension first: every running sequence contributes exactly one token,
-        // so a slot mid-prefill can never hold back the slots already generating.
-        for (slot_idx, maybe_seq) in slots.iter_mut().enumerate() {
-            let Some(seq) = maybe_seq.as_mut() else {
+        // Extension: each sequence of this step's group contributes one token.
+        for &slot_idx in &extend_set {
+            let Some(seq) = slots[slot_idx].as_mut() else {
                 continue;
             };
             let Some(tok) = seq.pending_token.take() else {
@@ -2432,18 +2236,24 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
             drafts[slot_idx].truncate(n_added);
         }
 
-        // Prefill with what capacity is left, capped per slot.
-        for (slot_idx, maybe_seq) in slots.iter_mut().enumerate() {
-            let Some(seq) = maybe_seq.as_mut() else {
+        // Prefill: one chunk of one sequence, ending at the next multiple of
+        // PREFILL_CHUNK positions.
+        let prefill_slot = order
+            .iter()
+            .copied()
+            .find(|&i| prefill_step && slots[i].as_ref().is_some_and(|s| s.pending_prompt.is_some()));
+        for slot_idx in prefill_slot {
+            let Some(seq) = slots[slot_idx].as_mut() else {
                 continue;
             };
             let Some(prompt) = seq.pending_prompt.take() else {
                 continue;
             };
 
-            let room = limits.physical_batch
+            let to_boundary = PREFILL_CHUNK - (seq.n_past.max(0) as usize % PREFILL_CHUNK);
+            let room = physical_batch()
                 .saturating_sub(batch.n_tokens() as usize)
-                .min(PREFILL_CHUNK);
+                .min(to_boundary);
             let start = seq.prefill_cursor;
             // Stop at the next checkpoint cut, so the state after this step is
             // the state at the cut, and before the next media chunk, which the
@@ -2458,18 +2268,13 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
                 continue;
             }
 
-            let score_from = seq.score.as_ref().map_or(usize::MAX, |s| s.from);
             let mut cursor = start;
             while cursor < end {
-                let scored = cursor >= score_from && cursor < last;
                 if batch
-                    .add(prompt[cursor], seq.n_past, &[seq.seq_id], cursor == last || scored)
+                    .add(prompt[cursor], seq.n_past, &[seq.seq_id], cursor == last)
                     .is_err()
                 {
                     break;
-                }
-                if scored {
-                    score_rows.push((batch.n_tokens() - 1, slot_idx));
                 }
                 seq.resident.push(prompt[cursor]);
                 seq.n_past += 1;
@@ -2548,6 +2353,11 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
             for seq in slots.iter_mut().flatten() {
                 seq.speculate = false;
             }
+            if let Ok(mut r) = spec_out.lock() {
+                r.method = None;
+                r.n_max = 0;
+                r.off_reason = Some(format!("the drafter lost step with the target: {e}"));
+            }
             for block in &mut drafts {
                 block.clear();
             }
@@ -2587,32 +2397,11 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
             }
         }
 
-        for (idx, slot_idx) in score_rows {
-            if let Some(sc) = slots[slot_idx].as_mut().and_then(|s| s.score.as_mut()) {
-                sc.rows.push(crate::toploc::top_k_from_logits(ctx.get_logits_ith(idx), sc.job.k));
-            }
-        }
-
         // Sample each sequence from its own logits index.
         for (logits_idx, slot_idx) in logits_slot {
             // This decode applied any recurrent rollback still pending.
             if let Some(seq) = slots[slot_idx].as_mut() {
                 seq.rollback_pending = false;
-            }
-            // A scoring sequence ends with its prefill, unsampled.
-            if let Some(sc) = slots[slot_idx].as_mut().and_then(|s| s.score.take()) {
-                let rows = if sc.rows.len() == sc.job.continuation.len() {
-                    Ok(sc.rows)
-                } else {
-                    Err(Error::Other(format!(
-                        "scored {} of {} continuation positions",
-                        sc.rows.len(),
-                        sc.job.continuation.len()
-                    )))
-                };
-                let _ = sc.job.reply.send(rows);
-                finalize_and_free(&mut ctx, &mut draft_ctx, &mut slots, &mut cached, policy.kind, slot_idx, &mut draining);
-                continue;
             }
             let block = std::mem::take(&mut drafts[slot_idx]);
             let done = if block.is_empty() {
@@ -2620,7 +2409,20 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
             } else {
                 let (done, accepted) =
                     sample_block_into(&model, &ctx, &mut slots, slot_idx, logits_idx, &block, model_id);
+                spec_drafted += block.len() as u64;
+                spec_accepted += u64::from(accepted);
+                spec_steps += 1;
                 if let Some(seq) = slots[slot_idx].as_mut() {
+                    if accepted == 0 {
+                        seq.lookup_misses = seq.lookup_misses.saturating_add(1);
+                        // One miss is common inside text that does repeat; only a
+                        // run of them makes the sequence wait.
+                        if seq.lookup_misses >= 2 {
+                            seq.lookup_wait = 1u16 << (seq.lookup_misses - 1).min(LOOKUP_MAX_BACKOFF_SHIFT);
+                        }
+                    } else {
+                        seq.lookup_misses = 0;
+                    }
                     // Rejected drafts were written into both caches; take them out.
                     let _ = ctx.clear_kv_cache_seq(Some(seq.seq_id as u32), Some(seq.n_past as u32), None);
                     seq.rollback_pending = recurrent_state;
@@ -2632,18 +2434,16 @@ fn scheduler_loop(params: SchedulerParams<'_>) -> Result<()> {
                 done
             };
             if done {
-                if let Some(fp) = migration {
-                    while let Ok(c) = control_rx.try_recv() {
-                        match c {
-                            Control::Export(e) => exports.push(e),
-                            Control::Resume(r, ticket) => resumes.push_back((r, ticket)),
-                            Control::Yield(ticket) => yields.push(ticket),
-                        }
-                    }
-                    serve_at_end(&mut ctx, &mut slots, slot_idx, &mut exports, fp, scratch);
-                }
                 finalize_and_free(&mut ctx, &mut draft_ctx, &mut slots, &mut cached, policy.kind, slot_idx, &mut draining);
             }
+        }
+        if spec_on
+            && let Ok(mut r) = spec_out.lock()
+            && r.verify_steps != spec_steps
+        {
+            r.drafted = spec_drafted;
+            r.accepted = spec_accepted;
+            r.verify_steps = spec_steps;
         }
     }
 
@@ -2703,6 +2503,7 @@ fn finalize_and_free(
         // prompt exactly as it was prefilled (media included, by content), then
         // every generated token that reached KV.
         let prompt_len = seq.prompt_ids.len();
+        c.prompt_len = prompt_len;
         c.ids.clear();
         c.ids.extend_from_slice(&seq.prompt_ids);
         c.ids.extend(seq.resident.get(prompt_len..).unwrap_or_default().iter().map(|t| crate::prefix_cache::text_id(t.0)));
@@ -2730,10 +2531,6 @@ fn serve_exports(
     slots: &mut [Option<Sequence>],
     cached: &mut [CachedPrefix],
     exports: &mut Vec<PendingExport>,
-    rx: &Receiver<Queued>,
-    waiting: &mut std::collections::VecDeque<Queued>,
-    resumes: &std::collections::VecDeque<(Box<SequenceResume>, u64)>,
-    queue_cap: usize,
     fp: ModelFingerprint,
     scratch: i32,
 ) {
@@ -2745,11 +2542,6 @@ fn serve_exports(
         }
         let ticket = exports[i].ticket;
         let Some(slot_idx) = slots.iter().position(|s| s.as_ref().is_some_and(|s| s.ticket == Some(ticket))) else {
-            if is_queued(ticket, rx, waiting, resumes, queue_cap) {
-                // Not admitted yet: served once its prompt is in.
-                i += 1;
-                continue;
-            }
             exports.remove(i).reply.fail(Error::KvSequence(format!(
                 "no running sequence holds ticket {ticket}: it finished, failed or was handed off"
             )));
@@ -2766,7 +2558,11 @@ fn serve_exports(
             i += 1;
             continue;
         }
-        let blob = seq.export_delta(ctx, fp, scratch);
+        let seq_id = seq.seq_id;
+        let blob = seq
+            .exporter
+            .get_or_insert_with(|| SequenceExport::new(fp, seq_id, scratch))
+            .export(ctx, &seq.resident);
         match (exports.remove(i).reply, blob) {
             (ExportReply::Delta(tx), blob) => {
                 let _ = tx.send(blob);
@@ -2782,137 +2578,6 @@ fn serve_exports(
                 let _ = tx.send(Ok(seq.hand_off(blob)));
             }
         }
-    }
-}
-
-/// Whether a ticket names a request or a resume that is waiting for a slot.
-///
-/// A ticket is handed out only once its request is in the channel, and an
-/// export of it is sent after that, so a request not yet taken off the
-/// channel when its export is read is still there: it is moved to the waiting
-/// list, in order, to be found. The waiting list is filled to `cap` at most,
-/// so an export of a ticket that names nothing cannot move the bounded
-/// channel into it; with the list full the answer is "perhaps", and the
-/// export waits for the queue to move.
-fn is_queued(
-    ticket: u64,
-    rx: &Receiver<Queued>,
-    waiting: &mut std::collections::VecDeque<Queued>,
-    resumes: &std::collections::VecDeque<(Box<SequenceResume>, u64)>,
-    cap: usize,
-) -> bool {
-    ticket_place(ticket, rx, waiting, resumes, cap) != Place::Gone
-}
-
-/// Where a ticket that no slot holds is: see [`is_queued`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
-    /// A request in the waiting list.
-    Waiting,
-    /// A moved sequence waiting for a slot to be rebuilt in.
-    Resume,
-    /// Not found with the waiting list full: it may still be in the channel.
-    Perhaps,
-    /// Nowhere: finished, failed, handed off or never issued.
-    Gone,
-}
-
-fn ticket_place(
-    ticket: u64,
-    rx: &Receiver<Queued>,
-    waiting: &mut std::collections::VecDeque<Queued>,
-    resumes: &std::collections::VecDeque<(Box<SequenceResume>, u64)>,
-    cap: usize,
-) -> Place {
-    if resumes.iter().any(|r| r.1 == ticket) {
-        return Place::Resume;
-    }
-    if waiting.iter().any(|q| q.ticket == Some(ticket)) {
-        return Place::Waiting;
-    }
-    while waiting.len() < cap {
-        let Ok(q) = rx.try_recv() else { return Place::Gone };
-        let found = q.ticket == Some(ticket);
-        waiting.push_back(q);
-        if found {
-            return Place::Waiting;
-        }
-    }
-    Place::Perhaps
-}
-
-/// Answer the delta exports of the sequence in `slot_idx`, which has just
-/// finished, from its final state, before its slot is freed. A request whose
-/// first sampled token ends it is freed in the step that samples it, so this is
-/// the only boundary where its prompt can be exported. A handoff of a finished
-/// sequence is left to be refused: there is nothing left to continue.
-fn serve_at_end(
-    ctx: &mut llama_cpp_2::context::LlamaContext,
-    slots: &mut [Option<Sequence>],
-    slot_idx: usize,
-    exports: &mut Vec<PendingExport>,
-    fp: ModelFingerprint,
-    scratch: i32,
-) {
-    let Some(seq) = slots[slot_idx].as_mut() else { return };
-    let Some(ticket) = seq.ticket else { return };
-    let mut i = 0;
-    while i < exports.len() {
-        if exports[i].ticket != ticket || !matches!(exports[i].reply, ExportReply::Delta(_)) {
-            i += 1;
-            continue;
-        }
-        let blob = if seq.multimodal {
-            Err(Error::KvSequence("a sequence holding media positions cannot be exported".into()))
-        } else if !seq.exportable_at_end() {
-            Err(Error::KvSequence(format!(
-                "ticket {ticket} finished at a point where its cache cannot be copied"
-            )))
-        } else {
-            seq.export_delta(ctx, fp, scratch)
-        };
-        if let ExportReply::Delta(tx) = exports.remove(i).reply {
-            let _ = tx.send(blob);
-        }
-    }
-}
-
-/// End every sequence asked to yield, between two steps: its result holds the
-/// tokens emitted so far (a sampled token waiting to be fed was emitted, and
-/// its commitment row recorded), with [`StopReason::Preempted`]. A pending
-/// export of it is answered first. One stopped inside its prompt holds only
-/// part of that prompt, so its cache is dropped rather than kept for reuse.
-#[allow(clippy::too_many_arguments)]
-fn end_preempted(
-    ctx: &mut llama_cpp_2::context::LlamaContext,
-    draft: &mut Option<llama_cpp_2::context::LlamaContext<'_>>,
-    slots: &mut [Option<Sequence>],
-    cached: &mut [CachedPrefix],
-    kind: Reuse,
-    exports: &mut Vec<PendingExport>,
-    migration: Option<ModelFingerprint>,
-    scratch: i32,
-    draining: &mut Vec<Draining>,
-) {
-    for slot_idx in 0..slots.len() {
-        let Some(seq) = slots[slot_idx].as_ref() else { continue };
-        if !seq.preempted {
-            continue;
-        }
-        if seq.pending_prompt.is_some() {
-            let seq = slots[slot_idx].take().expect("checked above");
-            let _ = ctx.clear_kv_cache_seq(Some(slot_idx as u32), None, None);
-            draft_seq_rm(draft, slot_idx as i32, None);
-            cached[slot_idx].forget();
-            if let Some(d) = seq.finish() {
-                draining.push(d);
-            }
-            continue;
-        }
-        if let Some(fp) = migration {
-            serve_at_end(ctx, slots, slot_idx, exports, fp, scratch);
-        }
-        finalize_and_free(ctx, draft, slots, cached, kind, slot_idx, draining);
     }
 }
 
@@ -3188,7 +2853,7 @@ fn choose_slot(free: &[bool], cached: &[CachedPrefix], kind: Reuse, namespace: N
         if c.namespace != namespace || c.ids.is_empty() {
             return 0;
         }
-        let shared = crate::prefix_cache::snap_out_of_media(spans, crate::prefix_cache::shared_prefix(&c.ids, ids));
+        let shared = c.reusable(crate::prefix_cache::snap_out_of_media(spans, crate::prefix_cache::shared_prefix(&c.ids, ids)));
         crate::prefix_cache::plan_rewind(kind, c.ids.len(), shared, &c.checkpoints.positions(), i64::MIN).reused()
     };
     let candidates = || (0..free.len()).filter(|&i| free[i]);
@@ -3215,7 +2880,6 @@ fn install(slots: &mut [Option<Sequence>], slot_idx: usize, mut seq: Sequence) {
 #[allow(clippy::too_many_arguments)]
 fn admit(
     model: &LlamaModel,
-    model_id: &str,
     ctx_size: i32,
     slots: &mut [Option<Sequence>],
     cached: &mut [CachedPrefix],
@@ -3228,7 +2892,7 @@ fn admit(
     if !free.contains(&true) {
         // No free slot — reject rather than block. Caller sheds load.
         let _ = req.result_tx.send(Err(Error::QueueFull {
-            model_id: model_id.to_string(),
+            model_id: "batched".into(),
             waiting: slots.len(),
             max: slots.len(),
         }));
@@ -3275,10 +2939,10 @@ fn admit(
     let namespace = Namespace::of(req.config.cache_salt.as_deref());
     let slot_idx = choose_slot(&free, cached, policy.kind, namespace, &staged.ids, &staged.spans)?;
     let shared = if cached[slot_idx].namespace == namespace {
-        crate::prefix_cache::snap_out_of_media(
+        cached[slot_idx].reusable(crate::prefix_cache::snap_out_of_media(
             &staged.spans,
             crate::prefix_cache::shared_prefix(&cached[slot_idx].ids, &staged.ids),
-        )
+        ))
     } else {
         0
     };
@@ -3330,6 +2994,8 @@ impl Sequence {
                 .with_reasoning(config.reasoning_tx),
             started: Instant::now(),
             speculate: false,
+            lookup_wait: 0,
+            lookup_misses: 0,
             reasoning_tokens: 0,
             forced: std::collections::VecDeque::new(),
             budget_closed: false,
@@ -3339,8 +3005,6 @@ impl Sequence {
             ticket: None,
             exporter: None,
             rollback_pending: false,
-            score: None,
-            preempted: false,
         }
     }
 }
@@ -3363,7 +3027,6 @@ fn admit_encoder_decoder(
     req: BatchRequest,
     enable_thinking: bool,
     encoded: &mut Option<(Namespace, Vec<LlamaToken>)>,
-    physical_batch: usize,
 ) {
     if !req.media.is_empty() {
         let _ = req.result_tx.send(Err(Error::Inference(
@@ -3389,15 +3052,6 @@ fn admit_encoder_decoder(
             return;
         }
     };
-    // The encoder takes its whole input in one physical batch; the backend
-    // aborts the process on a longer one.
-    if prompt.len() > physical_batch {
-        let _ = req.result_tx.send(Err(Error::Inference(format!(
-            "encoder input of {} tokens exceeds the physical batch of {physical_batch}",
-            prompt.len()
-        ))));
-        return;
-    }
     if prompt.len() as i32 >= ctx_size {
         let _ = req.result_tx.send(Err(Error::Inference(format!(
             "prompt of {} tokens exceeds context window {}",
@@ -3661,17 +3315,33 @@ fn render_prompt(
 mod prefix_tests {
     use super::*;
 
+    /// Each value stands for a whole prompt chunk of PREFILL_CHUNK positions,
+    /// the unit a cached prefix is reused in.
     fn ids(v: &[i32]) -> Vec<PrefixId> {
-        v.iter().map(|t| crate::prefix_cache::text_id(*t)).collect()
+        v.iter()
+            .flat_map(|t| std::iter::repeat_n(crate::prefix_cache::text_id(*t), PREFILL_CHUNK))
+            .collect()
     }
 
     fn slot_with(v: &[i32], namespace: Namespace, last_used: u64) -> CachedPrefix {
         CachedPrefix {
             ids: ids(v),
+            prompt_len: v.len() * PREFILL_CHUNK,
             namespace,
             last_used,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_prefix_is_reused_in_whole_prompt_chunks_only() {
+        let mut c = slot_with(&[1, 2, 3], Namespace::default(), 0);
+        assert_eq!(c.reusable(3 * PREFILL_CHUNK), 3 * PREFILL_CHUNK);
+        assert_eq!(c.reusable(2 * PREFILL_CHUNK + 7), 2 * PREFILL_CHUNK);
+        assert_eq!(c.reusable(PREFILL_CHUNK - 1), 0);
+        // Generated positions past the prompt are never reused.
+        c.prompt_len = PREFILL_CHUNK + 3;
+        assert_eq!(c.reusable(3 * PREFILL_CHUNK), PREFILL_CHUNK);
     }
 
     fn pick(cached: &[CachedPrefix], free: &[bool], prompt: &[i32]) -> usize {
@@ -3768,6 +3438,8 @@ mod prefix_tests {
             pending_token: None,
             multimodal: false,
             speculate: false,
+            lookup_wait: 0,
+            lookup_misses: 0,
             reasoning_tokens: 0,
             reasoning_budget: None,
             close_tokens: Vec::new(),
@@ -3778,8 +3450,6 @@ mod prefix_tests {
             ticket: None,
             exporter: None,
             rollback_pending: false,
-            score: None,
-            preempted: false,
         }
     }
 
@@ -3798,77 +3468,5 @@ mod prefix_tests {
         let seq = slots[chosen].as_ref().expect("installed");
         assert_eq!(seq.seq_id as usize, chosen, "slots[pick].seq_id == pick");
         assert!(slots[0].is_none(), "the first free slot is left free");
-    }
-
-    fn queued(ticket: u64) -> Queued {
-        let (result_tx, _) = tokio::sync::oneshot::channel();
-        let req = BatchRequest {
-            prompt: BatchPrompt::Raw(String::new()),
-            config: GenerationConfig::default(),
-            token_tx: None,
-            result_tx,
-            media: Vec::new(),
-        };
-        Queued { req, ticket: Some(ticket), score: None, export: None }
-    }
-
-    #[test]
-    fn a_ticket_is_placed_exactly_and_a_full_queue_answers_perhaps() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(4);
-        for t in 1..=3 {
-            tx.send(queued(t)).unwrap();
-        }
-        let mut waiting = std::collections::VecDeque::new();
-        let (result_tx, _) = tokio::sync::oneshot::channel();
-        let resume = SequenceResume {
-            blobs: Vec::new(),
-            next_token: 0,
-            generated: String::new(),
-            config: GenerationConfig::default(),
-            token_tx: None,
-            result_tx,
-        };
-        let resumes = std::collections::VecDeque::from([(Box::new(resume), 9u64)]);
-        assert_eq!(ticket_place(9, &rx, &mut waiting, &resumes, 2), Place::Resume);
-        // Full at two: a stale ticket is not known to be waiting.
-        assert_eq!(ticket_place(77, &rx, &mut waiting, &resumes, 2), Place::Perhaps);
-        assert_eq!(ticket_place(2, &rx, &mut waiting, &resumes, 2), Place::Waiting);
-        // Room again and the channel empty: a stale ticket is gone, so a
-        // yield of it is dropped rather than remembered.
-        assert_eq!(ticket_place(77, &rx, &mut waiting, &resumes, 8), Place::Gone);
-        assert_eq!(ticket_place(3, &rx, &mut waiting, &resumes, 8), Place::Waiting);
-    }
-
-    #[test]
-    fn an_export_of_a_stale_ticket_moves_no_more_than_the_queue_limit() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(4);
-        for t in 1..=4 {
-            tx.send(queued(t)).unwrap();
-        }
-        let mut waiting = std::collections::VecDeque::new();
-        let resumes = std::collections::VecDeque::new();
-        // A ticket that names nothing: the waiting list stops at the limit and
-        // the answer is to wait, not to drain the channel.
-        assert!(is_queued(99, &rx, &mut waiting, &resumes, 2));
-        assert_eq!(waiting.len(), 2);
-        assert!(is_queued(99, &rx, &mut waiting, &resumes, 2), "still full: still waits");
-        assert_eq!(waiting.len(), 2);
-        // A real ticket further back is found once there is room.
-        assert!(is_queued(3, &rx, &mut waiting, &resumes, 8));
-        assert_eq!(waiting.len(), 3);
-        // With the channel empty a ticket that names nothing is refused.
-        assert!(is_queued(4, &rx, &mut waiting, &resumes, 8));
-        assert!(!is_queued(99, &rx, &mut waiting, &resumes, 8));
-    }
-
-    #[test]
-    fn limits_are_brought_into_range_and_set_per_engine() {
-        let env = BatchLimits::from_env();
-        assert_eq!(BatchLimits::default(), env, "the default is what the environment gives");
-        let l = BatchLimits { max_slots: 0, physical_batch: 1, ..env }.checked();
-        assert_eq!((l.max_slots, l.physical_batch), (1, 32));
-        let two = env.with_max_slots(2);
-        assert_eq!(two.max_slots, 2);
-        assert_eq!(BatchLimits { max_slots: env.max_slots, ..two }, env, "nothing else changes");
     }
 }

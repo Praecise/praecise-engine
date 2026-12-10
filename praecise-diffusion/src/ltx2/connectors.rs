@@ -10,13 +10,6 @@
 //! rotary embeddings over token index) and feed-forward; a final RMS norm
 //! closes each stream.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
 
 use serde::Deserialize;
 
@@ -267,7 +260,7 @@ impl Ltx2Connectors {
         let k = cfg.feature_width() as usize;
         let n = hidden.len() / k;
         let (v, a) = (cfg.video(), cfg.audio());
-        if !hidden.len().is_multiple_of(k) || n == 0 || n > seq_len || !seq_len.is_multiple_of(v.registers as usize) || !seq_len.is_multiple_of(a.registers as usize) {
+        if hidden.len() % k != 0 || n == 0 || n > seq_len || seq_len % v.registers as usize != 0 || seq_len % a.registers as usize != 0 {
             return Err(Error::Request("prompt connector inputs disagree with the sequence length".into()));
         }
         let mut g = Graph::new(&self.backend)?;

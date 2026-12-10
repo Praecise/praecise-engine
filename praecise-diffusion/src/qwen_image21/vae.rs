@@ -8,15 +8,6 @@
 //! the duplicating shortcut keeps only the last temporal phase. Activations
 //! are laid out `[W, H, C, 1]`.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
@@ -255,7 +246,7 @@ impl Net<'_, '_> {
         self.add_bias(y, p)
     }
 
-    /// Channel RMS norm with gain, then `SiLU`.
+    /// Channel RMS norm with gain, then SiLU.
     fn norm_silu(&mut self, p: &str, x: Tn) -> Tn {
         let c = self.g.permute(x, [1, 2, 0, 3]);
         let c = self.g.cont(c);

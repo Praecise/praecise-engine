@@ -7,15 +7,6 @@
 //! over the last taps, which is what this module builds. Activations are laid
 //! out `[W, H, C, 1]`.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
@@ -243,7 +234,7 @@ impl Net<'_, '_> {
         self.add_bias(y, p)
     }
 
-    /// Channel RMS norm with gain, then `SiLU`.
+    /// Channel RMS norm with gain, then SiLU.
     fn norm_silu(&mut self, p: &str, x: Tn) -> Tn {
         let c = self.g.permute(x, [1, 2, 0, 3]);
         let c = self.g.cont(c);
@@ -408,10 +399,13 @@ impl QwenImageVae {
         steps.sort_by_key(|s| s.0);
         for (k, r) in steps {
             let p = format!("encoder.down_blocks.{k}");
-            x = if let Some((i, o)) = r { n.resnet(&p, x, i, o) } else {
-                let padded = n.g.pad_end(x, 1, 1);
-                let y = n.g.conv2d_stride2(n.w.get(&format!("{p}.resample.1.weight")), padded);
-                n.add_bias(y, &format!("{p}.resample.1"))
+            x = match r {
+                Some((i, o)) => n.resnet(&p, x, i, o),
+                None => {
+                    let padded = n.g.pad_end(x, 1, 1);
+                    let y = n.g.conv2d_stride2(n.w.get(&format!("{p}.resample.1.weight")), padded);
+                    n.add_bias(y, &format!("{p}.resample.1"))
+                }
             };
         }
         let top = *cfg.enc_dims().last().expect("validated");

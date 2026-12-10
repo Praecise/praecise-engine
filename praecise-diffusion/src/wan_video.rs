@@ -6,20 +6,12 @@
 //! padding rows take part through the transformer's text projection. The
 //! video is generated in a 48-channel latent at 1/16 of the resolution and
 //! 1/4 of the frame rate (plus the first frame), sampled with flow-shifted
-//! `UniPC` under classifier-free guidance, and decoded frame by frame by the
+//! UniPC under classifier-free guidance, and decoded frame by frame by the
 //! causal autoencoder.
 //!
 //! A conditioning image becomes the first latent frame: it is encoded, its
 //! tokens carry timestep 0, and it stays clean through sampling (zero
-//! velocity keeps a `UniPC` sample fixed).
-
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::similar_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
+//! velocity keeps a UniPC sample fixed).
 
 use std::time::Instant;
 

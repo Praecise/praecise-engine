@@ -13,15 +13,6 @@
 //! every query in the reference, so leaving it out changes nothing except
 //! the absolute positions, which are passed in.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -114,11 +105,12 @@ impl Gemma3Config {
         if self.use_bidirectional_attention == Some(true) {
             return Err(Error::Config("bidirectional attention is not implemented".into()));
         }
-        if let Some(a) = &self.hidden_activation
-            && a != "gelu_pytorch_tanh" {
+        if let Some(a) = &self.hidden_activation {
+            if a != "gelu_pytorch_tanh" {
                 return Err(Error::Config(format!("activation {a:?} is not implemented")));
             }
-        if !self.num_attention_heads.is_multiple_of(self.num_key_value_heads) || !self.head_dim.is_multiple_of(2) {
+        }
+        if self.num_attention_heads % self.num_key_value_heads != 0 || self.head_dim % 2 != 0 {
             return Err(Error::Config("text encoder head layout".into()));
         }
         let t = self.layer_types();
@@ -133,9 +125,12 @@ impl Gemma3Config {
     /// Whether each layer uses sliding-window attention.
     #[must_use]
     pub fn layer_types(&self) -> Vec<bool> {
-        if let Some(t) = &self.layer_types { t.iter().map(|s| s == "sliding_attention").collect() } else {
-            let p = self.sliding_window_pattern.unwrap_or(6);
-            (0..self.num_hidden_layers).map(|i| (i + 1) % p != 0).collect()
+        match &self.layer_types {
+            Some(t) => t.iter().map(|s| s == "sliding_attention").collect(),
+            None => {
+                let p = self.sliding_window_pattern.unwrap_or(6);
+                (0..self.num_hidden_layers).map(|i| (i + 1) % p != 0).collect()
+            }
         }
     }
 
@@ -443,7 +438,7 @@ mod parity {
             let tag = case["tag"].as_str().unwrap();
             let tokens: Vec<u32> = case["tokens"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect();
             let ours = e.forward(&tokens, case["start"].as_u64().unwrap() as usize).unwrap();
-            let reference: Vec<f32> = std::fs::read(d.join(format!("out_{tag}.bin"))).unwrap().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let reference: Vec<f32> = std::fs::read(d.join(format!("out_{tag}.bin"))).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
             assert_eq!(ours.len(), reference.len(), "length");
             let (mut dot, mut na, mut nb, mut maxerr, mut maxref) = (0f64, 0f64, 0f64, 0f64, 0f64);
             for (a, b) in ours.iter().zip(&reference) {

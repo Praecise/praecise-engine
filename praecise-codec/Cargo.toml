@@ -1,6 +1,6 @@
 [package]
 name = "praecise-codec"
-version = "0.2.0"
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Praecise Engine video codecs: in-process H.264, H.265 and AV1 decoding and H.264 and AV1 encoding in MP4 and WebM, with Opus sound."
@@ -9,10 +9,10 @@ description = "Praecise Engine video codecs: in-process H.264, H.265 and AV1 dec
 thiserror = "2"
 libc = "0.2"
 # H.264 encode, built from the bundled source (BSD-2-Clause).
-openh264 = { version = "0.9.10", default-features = false, features = ["source"] }
+openh264 = { version = "0.9.8", default-features = false, features = ["source"] }
 # H.264 and H.265 decode, pure Rust (MIT OR Apache-2.0).
-rust_h264 = "0.6.1"
-rust_h265 = "0.4.1"
+rust_h264 = "0.4.0"
+rust_h265 = "0.1.0"
 # AV1 encode, pure Rust (BSD-2-Clause); no assembly, so no assembler is needed.
 rav1e = { version = "0.8.1", default-features = false, features = ["threading"] }
 # AV1 decode, pure Rust (BSD-2-Clause); no assembly, as above.

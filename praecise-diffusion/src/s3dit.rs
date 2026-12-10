@@ -13,15 +13,6 @@
 //! reordered at load so each head's pairs sit half a head apart, and the
 //! rotation is applied from host tables.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
@@ -88,7 +79,7 @@ impl S3DitConfig {
         if self.n_kv_heads != self.n_heads || !self.qk_norm || self.siglip_feat_dim.is_some() {
             return bad("only full-head attention with query/key norms and no image features is implemented");
         }
-        if !self.dim.is_multiple_of(self.n_heads) || self.axes_dims.len() != 3 || self.axes_lens.len() != 3 {
+        if self.dim % self.n_heads != 0 || self.axes_dims.len() != 3 || self.axes_lens.len() != 3 {
             return bad("expected three rotary axes over whole heads");
         }
         if self.axes_dims.iter().sum::<u64>() != self.head_dim() || self.axes_dims.iter().any(|d| d % 2 != 0) {

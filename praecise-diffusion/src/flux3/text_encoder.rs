@@ -10,13 +10,6 @@
 //! rotary positions; positions run sequentially through the padding, which
 //! attends only to the prompt tokens, as the reference padding mask makes it.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use std::path::Path;
 
 use crate::error::{Error, Result};
@@ -53,8 +46,6 @@ pub struct TextEncoder {
     pad: u32,
     layers: Vec<usize>,
     exact: bool,
-    padding_position: Option<i32>,
-    max_tokens: usize,
 }
 
 impl std::fmt::Debug for TextEncoder {
@@ -101,31 +92,13 @@ impl TextEncoder {
         let backend = Backend::select(opts.cpu_threads)?;
         tracing::info!(backend = backend.name(), gpu = backend.is_gpu(), "text encoder backend selected");
         let w = Weights::load(&backend, &st, &cfg.weight_specs(LAYOUT, last, opts.precision.wtype())?)?;
-        Ok(Self { backend, cfg, w, theta, tokenizer, pad, layers: layers.to_vec(), exact: opts.precision == Precision::F32, padding_position: None, max_tokens: MAX_TOKENS })
-    }
-
-    /// Give every padding token position `pos` instead of continuing the
-    /// prompt's positions through the padding. The image model was trained so
-    /// (its reference passes position 1 for padding), and it attends to the
-    /// padding, so the context depends on it.
-    #[must_use]
-    pub fn with_padding_position(mut self, pos: i32) -> Self {
-        self.padding_position = Some(pos);
-        self
+        Ok(Self { backend, cfg, w, theta, tokenizer, pad, layers: layers.to_vec(), exact: opts.precision == Precision::F32 })
     }
 
     /// Width of one context token.
     #[must_use]
     pub fn context_width(&self) -> usize {
         self.cfg.hidden_size as usize * self.layers.len()
-    }
-
-    /// Truncate prompts to `n` tokens (template included) instead of
-    /// [`MAX_TOKENS`].
-    #[must_use]
-    pub fn with_max_tokens(mut self, n: usize) -> Self {
-        self.max_tokens = n.min(MAX_TOKENS);
-        self
     }
 
     /// Template, tokenize and pad `prompt`: to `fixed_length` tokens when
@@ -141,9 +114,9 @@ impl TextEncoder {
         let text = format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n");
         let enc = self.tokenizer.encode(text, false).map_err(|e| Error::Tokenizer(e.to_string()))?;
         let mut ids: Vec<i32> = enc.get_ids().iter().map(|&t| t as i32).collect();
-        ids.truncate(fixed_length.unwrap_or(self.max_tokens));
+        ids.truncate(fixed_length.unwrap_or(MAX_TOKENS));
         let real = ids.len();
-        let n = fixed_length.unwrap_or_else(|| (real.div_ceil(PAD_MULTIPLE) * PAD_MULTIPLE).min(self.max_tokens));
+        let n = fixed_length.unwrap_or_else(|| (real.div_ceil(PAD_MULTIPLE) * PAD_MULTIPLE).min(MAX_TOKENS));
         ids.resize(n, self.pad as i32);
         Ok(PromptTokens { ids, real })
     }
@@ -158,9 +131,8 @@ impl TextEncoder {
         let io = qwen3::build(&mut g, &self.cfg, &self.w, LAYOUT, n as i64, &self.layers, self.theta, self.exact);
         g.finish(&[io.out])?;
         g.set_i32(io.tokens, &t.ids);
-        // Text-only prompts take plain sequential positions, through the
-        // padding unless it has a position of its own.
-        let pos: Vec<i32> = (0..n as i32).map(|i| self.padding_position.filter(|_| i as usize >= t.real).unwrap_or(i)).collect();
+        // Text-only prompts take plain sequential positions, padding included.
+        let pos: Vec<i32> = (0..n as i32).collect();
         g.set_i32(io.positions, &pos);
         g.set_f16(io.mask, &qwen3::mask(n, t.real));
         g.compute()?;
@@ -195,7 +167,7 @@ mod parity {
             assert_eq!(t.ids, want_ids, "case {i}: token ids");
             assert_eq!(t.real, c["real"].as_u64().unwrap() as usize);
             let ours = te.encode_tokens(&t).unwrap();
-            let want: Vec<f32> = std::fs::read(root.join(format!("ctx{i}.f32"))).unwrap().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let want: Vec<f32> = std::fs::read(root.join(format!("ctx{i}.f32"))).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
             assert_eq!(ours.len(), want.len());
             let (mut dot, mut a2, mut b2, mut d2) = (0f64, 0f64, 0f64, 0f64);
             for (&a, &b) in ours.iter().zip(&want) {

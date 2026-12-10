@@ -15,14 +15,6 @@
 //! the padding is held at zero throughout sampling. The task description is
 //! wrapped in the structured JSON caption the model was trained on.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -265,7 +257,7 @@ impl Cosmos3 {
         if emb.domain >= domains {
             return bad(format!("embodiment {} uses domain {}, the model has {domains}", req.embodiment, emb.domain));
         }
-        if req.chunk_size == 0 || !req.chunk_size.is_multiple_of(4) {
+        if req.chunk_size == 0 || req.chunk_size % 4 != 0 {
             return bad("chunk_size must be a positive multiple of 4".into());
         }
         if !(req.fps > 0.0 && req.fps.is_finite()) {
@@ -293,7 +285,7 @@ impl Cosmos3 {
                 first.width, first.height, req.resolution_tier
             ));
         }
-        if !first.width.is_multiple_of(32) || !first.height.is_multiple_of(32) {
+        if first.width % 32 != 0 || first.height % 32 != 0 {
             return bad(format!("canvas {}x{} is not a multiple of 32", first.width, first.height));
         }
         match (&req.mode, &req.actions) {

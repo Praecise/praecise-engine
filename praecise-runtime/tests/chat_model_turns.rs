@@ -470,6 +470,12 @@ fn same_reply_beside_other_requests(backend: &Arc<LlamaBackend>, path: &str) {
     }
     engine.shutdown();
     eprintln!("[{name}] beside others: alone {} tokens, started together {} tokens, arriving midway {} tokens", alone.0, together.0, midway.0);
+    if together != alone {
+        let a = format!("{:?}{}", alone.2, alone.1);
+        let t = format!("{:?}{}", together.2, together.1);
+        let at = a.chars().zip(t.chars()).take_while(|(x, y)| x == y).count();
+        eprintln!("[{name}] first difference at char {at}:\nalone:    {:?}\ntogether: {:?}", a.chars().skip(at.saturating_sub(40)).take(120).collect::<String>(), t.chars().skip(at.saturating_sub(40)).take(120).collect::<String>());
+    }
     assert_eq!(together, alone, "[{name}] the reply changed when started together with other requests");
     assert_eq!(midway, alone, "[{name}] the reply changed when other requests were already running");
 }

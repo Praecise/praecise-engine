@@ -21,9 +21,6 @@
 //! [`result::InferenceResult`], [`result::StopReason`], [`error::Error`] —
 //! compiles and is usable with or without a bundled backend.
 
-/// Stage attestation: hashes of what a stage computed, a chain digest, a replay
-/// verifier and a seeded spot-check sampler. Backend-agnostic.
-pub mod attestation;
 /// Admission and queueing: a two-term cost model (prefill and decode learned
 /// separately), a queue-wait SLO instead of an end-to-end deadline, and a
 /// scheduler that answers with an ETA before it ever refuses. Backend-agnostic.
@@ -34,12 +31,8 @@ pub mod backend;
 /// Allocator simulation — **retired**. Its cost model was refuted by
 /// measurement; kept as a record of a self-consistent simulation being wrong.
 pub mod bench_alloc;
-/// Concurrency sweep: valid output per hour at each level, a marginal-gain
-/// stopping rule, a validity gate, and a pinned configuration. Backend-agnostic.
-pub mod concurrency_sweep;
 pub mod config;
 pub mod denoise;
-pub mod ds4;
 /// Published speculative drafters, their licences, and the known ways a
 /// deployment silently underperforms. Backend-agnostic catalogue data.
 pub mod drafters;
@@ -47,9 +40,6 @@ pub mod drafters;
 /// all, rather than how to draft them better. Backend-agnostic.
 pub mod entropy;
 pub mod error;
-/// The hardware layer: which accelerators the machine has (every vendor),
-/// which backend drives each, and the decode ceiling their memory sets.
-pub use praecise_hardware as hardware;
 /// Moving a live sequence's KV cache between engine instances of the same
 /// model: versioned, integrity-checked, incremental blobs. The format and its
 /// checks are backend-agnostic; export and import need a bundled backend.
@@ -60,14 +50,10 @@ pub mod ngram;
 /// PRAX — **retired**. Draft-block sizing, measured on hardware to have no
 /// effect on throughput (~5% across a 16x range, non-monotonic). Kept for the
 /// negative result; nothing calls it. See the module docs.
-pub mod model_backend;
 pub mod prax;
 /// Prefix reuse across requests: what each kind of model memory can rewind,
 /// where checkpoints go, and whose cache a request may match. Backend-agnostic.
 pub mod prefix_cache;
-/// A persistent prefix store: backend state for prompt prefixes kept on disk,
-/// found by longest prefix, bounded by a budget.
-pub mod prefix_store;
 /// Layer-pipeline serving: one model's blocks split across machines on a LAN.
 pub mod pipeline;
 pub mod prompt;
@@ -106,10 +92,6 @@ pub mod batching;
 #[cfg(feature = "bundled-llama")]
 pub mod denoise_engine;
 
-/// llama.cpp as a [`model_backend::ModelBackend`]. Compiled only with a bundled backend.
-#[cfg(feature = "bundled-llama")]
-pub mod llama_backend;
-
 /// Loaded model + drafter handles. Compiled only with a bundled backend.
 #[cfg(feature = "bundled-llama")]
 pub mod loaded;
@@ -119,6 +101,9 @@ pub mod loaded;
 #[cfg(feature = "bundled-llama")]
 pub mod ngram_decode;
 
+/// Drafting from a sequence's own earlier tokens; backend-agnostic.
+pub mod prompt_lookup;
+
 /// Self-speculative decode (DFlash / MTP). Compiled only with a bundled backend.
 #[cfg(feature = "bundled-llama")]
 pub mod speculative;
@@ -126,22 +111,6 @@ pub mod speculative;
 /// Cross-encoder reranking. Compiled only with a bundled backend.
 #[cfg(feature = "bundled-llama")]
 pub mod rerank;
-
-/// The decision request and answer types and the probability arithmetic, with
-/// no backend.
-pub mod decision_types;
-
-/// Typed decisions from any instruct model: option scores read in one
-/// forward pass, with order rotation, shared-state batching and a digest.
-pub mod decide;
-/// Calibration of the `decide` probabilities: temperature fit, ECE,
-/// abstain and the option-subset ensemble.
-pub mod decide_calibration;
-
-/// Decision models: typed questions answered in one forward pass. Compiled
-/// only with a bundled backend.
-#[cfg(feature = "bundled-llama")]
-pub mod decision;
 
 /// Pooled embeddings of text, pictures and video. Compiled only with a
 /// bundled backend.
@@ -194,8 +163,8 @@ pub use stream::{matched_stop_len, Reply, ReplyFormat, ReplyReader, StopStream};
 
 #[cfg(feature = "bundled-llama")]
 pub use batching::{
-    max_slots, BatchEngine, BatchLimits, BatchPrompt, BatchRequest, ScoreRows, SequenceHandoff, SequenceResume,
-    SequenceTicket,
+    max_slots, BatchEngine, BatchPrompt, BatchRequest, BatchSpeculation, SequenceHandoff, SequenceResume,
+    SequenceTicket, SpeculationReport,
 };
 #[cfg(feature = "bundled-llama")]
 pub use chat_format::{ChatFormat, ChatStream, ChatTemplateSource, ChatTurn};

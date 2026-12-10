@@ -1,9 +1,9 @@
 [package]
 name = "praecise-runtime"
-version = "0.2.0"
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Praecise Engine runtime: the ModelBackend trait, typed decisions, speculative decode (DFlash/MTP), sampling, and the backend-agnostic inference API. Sits on top of a backend (llama.cpp first) that is either bundled or provided by the host."
+description = "Praecise Engine — inference-acceleration runtime: speculative decode (DFlash/MTP), sampling, and the backend-agnostic inference API. Sits on top of a backend (llama.cpp first) that is either bundled or provided by the host."
 
 [dependencies]
 # The llama.cpp backend is OPTIONAL. Enable `bundled-llama` for standalone use
@@ -12,24 +12,21 @@ description = "Praecise Engine runtime: the ModelBackend trait, typed decisions,
 # backend handle, so the backend — and its GPU context — loads once rather than
 # being duplicated.
 llama-cpp-2 = { path = "../llama-cpp-2", optional = true }
-# The ds4 engine (Amazon Ergo with SSD expert streaming), vendored and linked.
-ds4-sys = { path = "../ds4-sys", optional = true }
 # Image heads and decoders for image generation on a language backbone.
 praecise-diffusion = { path = "../praecise-diffusion", optional = true }
-praecise-hardware = { path = "../praecise-hardware" }
 thiserror = "2"
 tracing = "0.1"
 encoding_rs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.11"
+sha2 = "0.10"
 hex = "0.4"
 tokio = { version = "1", features = ["sync"] }
 # Layer-pipeline links: ephemeral key exchange and authenticated encryption.
-x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
-chacha20poly1305 = "0.11"
-hkdf = "0.13"
-getrandom = "0.4"
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+getrandom = "0.2"
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
@@ -37,77 +34,17 @@ libc = "0.2"
 
 [features]
 default = []
-# Marks a build that carries the remote backend. Set by the `praecise-remote`
-# crate, which holds the client; nothing in this crate opens a connection.
-remote = []
 # Bundle and build the llama.cpp backend for standalone use. Omit when the host
 # application already provides llama-cpp-2.
 bundled-llama = ["dep:llama-cpp-2"]
-# Link ds4 (CPU build). `ds4-cuda` adds its CUDA backend and needs nvcc.
-ds4 = ["dep:ds4-sys"]
-ds4-cuda = ["ds4", "ds4-sys/cuda"]
 # Backend accelerators — only meaningful with a bundled backend, so each implies
 # `bundled-llama`.
-# `bundled-llama`. One per ggml backend, under the name
-# `praecise_hardware::route::GgmlBackend::feature` gives it; `praecise-hw`
-# prints the ones a machine needs.
-# NVIDIA.
 cuda = ["bundled-llama", "llama-cpp-2/cuda", "praecise-diffusion?/cuda"]
 cuda-no-vmm = ["bundled-llama", "llama-cpp-2/cuda-no-vmm"]
-# AMD: ROCm through HIP (Radeon, Instinct, Ryzen integrated GPUs).
-rocm = ["bundled-llama", "llama-cpp-2/rocm", "praecise-diffusion?/rocm"]
-# Apple.
+rocm = ["bundled-llama", "llama-cpp-2/rocm"]
 metal = ["bundled-llama", "llama-cpp-2/metal", "praecise-diffusion?/metal"]
-# Any vendor's GPU with a Vulkan driver.
-vulkan = ["bundled-llama", "llama-cpp-2/vulkan", "praecise-diffusion?/vulkan"]
-# Intel: oneAPI SYCL (Arc, integrated Xe, data-centre GPUs).
-sycl = ["bundled-llama", "llama-cpp-2/sycl", "praecise-diffusion?/sycl"]
-# Intel: OpenVINO (CPU, GPU and NPU; GGML_OPENVINO_DEVICE selects).
-openvino = ["bundled-llama", "llama-cpp-2/openvino", "praecise-diffusion?/openvino"]
-# Qualcomm: OpenCL on Adreno GPUs.
-opencl = ["bundled-llama", "llama-cpp-2/opencl", "praecise-diffusion?/opencl"]
-# Qualcomm: the Hexagon NPU.
-hexagon = ["bundled-llama", "llama-cpp-2/hexagon", "praecise-diffusion?/hexagon"]
-# Huawei: Ascend NPUs through CANN.
-cann = ["bundled-llama", "llama-cpp-2/cann", "praecise-diffusion?/cann"]
-# Moore Threads: MUSA.
-musa = ["bundled-llama", "llama-cpp-2/musa", "praecise-diffusion?/musa"]
-# WebGPU through Dawn, on any vendor's GPU.
-webgpu = ["bundled-llama", "llama-cpp-2/webgpu", "praecise-diffusion?/webgpu"]
-# IBM Z: the on-chip accelerator through zDNN.
-zdnn = ["bundled-llama", "llama-cpp-2/zdnn", "praecise-diffusion?/zdnn"]
-# Esperanto ET-SoC.
-et = ["bundled-llama", "llama-cpp-2/et", "praecise-diffusion?/et"]
-# CPU kernels: AMD ZenDNN on Zen, Arm KleidiAI on AArch64 (SVE, SME), a BLAS.
-zendnn = ["bundled-llama", "llama-cpp-2/zendnn"]
-kleidiai = ["bundled-llama", "llama-cpp-2/kleidiai"]
-blas = ["bundled-llama", "llama-cpp-2/blas"]
-# A ggml backend reached through virglrenderer from inside a virtual machine.
-virtgpu = ["bundled-llama", "llama-cpp-2/virtgpu"]
+vulkan = ["bundled-llama", "llama-cpp-2/vulkan"]
 # Image and audio input in the batching engine, through llama.cpp mtmd.
 mtmd = ["bundled-llama", "llama-cpp-2/mtmd"]
 # Image generation on a language backbone, with its image side from praecise-diffusion.
 image-gen = ["bundled-llama", "dep:praecise-diffusion"]
-
-[dev-dependencies]
-praecise-host = { path = "../praecise-host" }
-
-[[example]]
-name = "ds4_ask"
-required-features = ["ds4"]
-
-[[example]]
-name = "ds4_stage_check"
-required-features = ["ds4"]
-
-[[example]]
-name = "decide_eval"
-required-features = ["bundled-llama"]
-
-[[example]]
-name = "prefix_measure"
-required-features = ["bundled-llama"]
-
-[[example]]
-name = "attest_measure"
-required-features = ["bundled-llama"]

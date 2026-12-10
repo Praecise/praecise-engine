@@ -10,15 +10,6 @@
 //! with the embedding of timestep zero while the target and the text use the
 //! current timestep.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 #[cfg(test)]
 pub(crate) mod parity;
 pub mod pipeline;
@@ -111,12 +102,15 @@ impl QwenImageConfig {
     fn linear(v: &mut Vec<WeightSpec>, name: &str, out: u64, inp: u64, ty: WType, rows: Option<Vec<usize>>) {
         let w = WeightSpec::new(format!("{name}.weight"), &[out, inp], ty);
         let b = WeightSpec::new(format!("{name}.bias"), &[out], WType::F32);
-        if let Some(r) = rows {
-            v.push(w.with_rows(r.clone()));
-            v.push(b.with_rows(r));
-        } else {
-            v.push(w);
-            v.push(b);
+        match rows {
+            Some(r) => {
+                v.push(w.with_rows(r.clone()));
+                v.push(b.with_rows(r));
+            }
+            None => {
+                v.push(w);
+                v.push(b);
+            }
         }
     }
 
@@ -217,7 +211,7 @@ struct Mod {
 }
 
 /// The two modulations (attention, feed-forward) of `{p}.{s}_mod` for the
-/// embedding `temb` (already through `SiLU`).
+/// embedding `temb` (already through SiLU).
 fn mods(g: &mut Graph, w: &Weights, name: &str, temb: Tn, d: i64) -> [Mod; 2] {
     let m = lin(g, w, name, temb);
     let mut part = |i: i64| g.view_1d(m, d, (i * d) as usize);

@@ -25,14 +25,6 @@ struct llama_rs_chat_parse_state_oaicompat {
         : syntax(std::move(syntax_in)) {}
 };
 
-// The tool choice arrives as the bare word (auto, none, required) or as the JSON object of the OpenAI field.
-static common_json tool_choice_from_string(const std::string & value) {
-    if (!value.empty() && value[0] == '{') {
-        return common_json::parse(value);
-    }
-    return common_json(value);
-}
-
 static std::string random_string(size_t length = 32) {
     static constexpr char chars[] =
         "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -339,7 +331,7 @@ extern "C" llama_rs_status llama_rs_apply_chat_template_with_tools_oaicompat(
         }
 
         auto params = common_chat_templates_apply(tmpls.get(), inputs);
-        out_result->prompt = llama_rs_dup_string(params.prompt.str());
+        out_result->prompt = llama_rs_dup_string(params.prompt);
         if (!params.grammar.empty()) {
             out_result->grammar = llama_rs_dup_string(params.grammar);
         }
@@ -457,7 +449,7 @@ static llama_rs_status apply_chat_template_oaicompat(
             inputs.tools = common_chat_tools_parse_oaicompat(common_json::parse(params->tools));
         }
         if (params->tool_choice && std::strlen(params->tool_choice) > 0) {
-            inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(tool_choice_from_string(params->tool_choice), inputs.tools);
+            inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(params->tool_choice);
         }
         if (params->json_schema && std::strlen(params->json_schema) > 0) {
             inputs.json_schema = params->json_schema;
@@ -479,7 +471,7 @@ static llama_rs_status apply_chat_template_oaicompat(
         }
 
         auto params_out = common_chat_templates_apply(tmpls.get(), inputs);
-        out_result->prompt = llama_rs_dup_string(params_out.prompt.str());
+        out_result->prompt = llama_rs_dup_string(params_out.prompt);
         if (!params_out.grammar.empty()) {
             out_result->grammar = llama_rs_dup_string(params_out.grammar);
         }
@@ -957,8 +949,8 @@ extern "C" llama_rs_status llama_rs_chat_tool_choice_parse_oaicompat(
         return LLAMA_RS_STATUS_OK;
     }
     try {
-        const auto parsed = common_chat_tool_choice_parse_oaicompat(tool_choice_from_string(tool_choice), {});
-        *out_choice = static_cast<llama_rs_chat_tool_choice_oaicompat>(parsed.mode);
+        const auto parsed = common_chat_tool_choice_parse_oaicompat(tool_choice);
+        *out_choice = static_cast<llama_rs_chat_tool_choice_oaicompat>(parsed);
         return LLAMA_RS_STATUS_OK;
     } catch (const std::exception &) {
         return LLAMA_RS_STATUS_EXCEPTION;

@@ -6,11 +6,6 @@
 //! quantile statistics) and the shared base holding the video autoencoder
 //! and the text encoder, at the paths the policy config names.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
@@ -506,7 +501,7 @@ impl<'p> Rollout<'p> {
 /// # Errors
 /// When the image does not divide into the grid.
 pub fn frames_from_grid(width: usize, height: usize, rgb: &[u8], cameras: usize, frames: usize) -> Result<Vec<Vec<Frame>>> {
-    if cameras == 0 || frames == 0 || rgb.len() != width * height * 3 || !width.is_multiple_of(cameras) || !height.is_multiple_of(frames) {
+    if cameras == 0 || frames == 0 || rgb.len() != width * height * 3 || width % cameras != 0 || height % frames != 0 {
         return Err(Error::Request(format!("a {width}x{height} image is not a grid of {frames} rows by {cameras} cameras")));
     }
     let (cw, ch) = (width / cameras, height / frames);

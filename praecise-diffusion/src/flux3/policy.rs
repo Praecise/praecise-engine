@@ -8,15 +8,6 @@
 //! (snapshots of the last `n_obs` frames, the state history and optionally the
 //! past actions on conditioning layer `-1`).
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use std::path::PathBuf;
 
 use serde_json::Value;
@@ -362,7 +353,7 @@ pub fn sample_chunk(
     if noise.video.len() != LATENT_CHANNELS * nt * lh * lw || noise.action.len() != d * k {
         return Err(Error::Request("noise does not match the policy shapes".into()));
     }
-    if !ctx.len().is_multiple_of(width) || ctx_uncond.is_some_and(|u| !u.len().is_multiple_of(width)) {
+    if ctx.len() % width != 0 || ctx_uncond.is_some_and(|u| u.len() % width != 0) {
         return Err(Error::Request("text context width does not match the transformer".into()));
     }
     let action_name = cfg.action_modality.as_str();
@@ -439,11 +430,10 @@ impl std::fmt::Debug for ActionPolicy {
     }
 }
 
-/// Check that a transformer carries the streams the settings name, and
-/// output heads for the video and action streams the policy reads.
+/// Check that a transformer carries the streams the settings name.
 ///
 /// # Errors
-/// When a stream is missing, has the wrong width or lacks its head.
+/// When a stream is missing or has the wrong width.
 pub fn check_transformer(cfg: &PolicyConfig, dit: &Flux3Transformer) -> Result<()> {
     let dc = dit.config();
     let want = [
@@ -457,15 +447,7 @@ pub fn check_transformer(cfg: &PolicyConfig, dit: &Flux3Transformer) -> Result<(
             return Err(Error::Config(format!("transformer stream {name} does not carry {ch} channels")));
         }
     }
-    require_heads(dc, &["video", cfg.action_modality.as_str()])
-}
-
-/// Every stream of `names` has an output head.
-fn require_heads(dc: &super::Flux3Config, names: &[&str]) -> Result<()> {
-    match names.iter().find(|n| !dc.output_streams.iter().any(|m| m == *n)) {
-        Some(n) => Err(Error::Config(format!("transformer stream {n} has no output head"))),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// Pack an observation into conditioning tokens with the video autoencoder.
@@ -600,31 +582,3 @@ impl ActionPolicy {
 
 #[cfg(test)]
 mod parity;
-
-#[cfg(test)]
-mod head_tests {
-    use super::*;
-
-    #[test]
-    fn a_policy_needs_heads_on_the_streams_it_reads() {
-        let stream = |m: &str| (m.to_owned(), 8);
-        let mut dc = super::super::Flux3Config {
-            hidden_size: 32,
-            head_dim: 16,
-            mlp_hidden: 96,
-            depth: 1,
-            depth_single_blocks: 1,
-            depth_late_blocks: 0,
-            context_in_dim: 24,
-            vec_in_dim: None,
-            streams: vec![stream("action"), stream("action_cond"), stream("video"), stream("video_cond")],
-            axes_dim: [4; 4],
-            output_streams: vec!["action".into(), "video".into()],
-            flow_map: false,
-        };
-        assert!(require_heads(&dc, &["video", "action"]).is_ok());
-        dc.output_streams = vec!["video".into()];
-        let err = require_heads(&dc, &["video", "action"]).unwrap_err().to_string();
-        assert!(err.contains("action has no output head"), "{err}");
-    }
-}

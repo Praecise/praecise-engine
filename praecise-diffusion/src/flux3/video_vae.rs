@@ -15,14 +15,6 @@
 //! token order time-major, then height, then width; every layer's dense math
 //! runs on the selected backend.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use crate::error::{Error, Result};
 use crate::ggml::{Backend, Graph, HostTensor, Tn, WType, WeightSpec, Weights};
 use crate::pipeline::{LoadOptions, Precision};
@@ -104,7 +96,7 @@ impl VaeConfig {
         }
         for (i, &h) in self.num_heads.iter().enumerate() {
             let dim = self.embed_dim << i;
-            if h == 0 || !dim.is_multiple_of(h) || !(dim / h).is_multiple_of(8) {
+            if h == 0 || dim % h != 0 || (dim / h) % 8 != 0 {
                 return Err(Error::Config(format!("stage {i}: width {dim} over {h} heads needs a head width divisible by 8")));
             }
         }
@@ -303,7 +295,7 @@ fn rope_tables(dims: [usize; 3], hd: usize) -> (Vec<f32>, Vec<f32>) {
             for x in 0..dims[2] {
                 for (axis, pos) in [t, y, x].into_iter().enumerate() {
                     for (j, f) in freqs.iter().enumerate() {
-                        half[axis * chunk / 2 + j] = f64::from(pos as f32 * *f as f32);
+                        half[axis * chunk / 2 + j] = (pos as f32 * *f as f32) as f64;
                     }
                 }
                 for _ in 0..2 {
@@ -437,7 +429,7 @@ impl VideoVae {
     /// On a frame count off the `4k + 1` grid, a size mismatch or a backend
     /// failure.
     pub fn encode_chunked(&self, video: &[f32], frames: usize, h: usize, w: usize) -> Result<(Vec<f32>, [usize; 3])> {
-        if frames == 0 || !(frames - 1).is_multiple_of(TEMPORAL_DOWNSAMPLE) {
+        if frames == 0 || (frames - 1) % TEMPORAL_DOWNSAMPLE != 0 {
             return Err(Error::Config(format!("the autoencoder takes 4k + 1 frames, got {frames}")));
         }
         if video.len() != 3 * frames * h * w {
@@ -648,7 +640,7 @@ impl VideoVae {
                         o[..c].copy_from_slice(&a[s * c..][..c]);
                         o[c..].copy_from_slice(&b[s * c..][..c]);
                         for k in 0..c {
-                            skip[(d * g.h * g.w + s) * c + k] = f32::midpoint(a[s * c + k], b[s * c + k]);
+                            skip[(d * g.h * g.w + s) * c + k] = (a[s * c + k] + b[s * c + k]) * 0.5;
                         }
                     }
                 }
@@ -834,7 +826,7 @@ mod parity {
     use std::path::PathBuf;
 
     fn f32s(p: &std::path::Path) -> Vec<f32> {
-        std::fs::read(p).unwrap().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+        std::fs::read(p).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
     }
 
     fn agreement(ours: &[f32], reference: &[f32]) -> (f64, f64) {

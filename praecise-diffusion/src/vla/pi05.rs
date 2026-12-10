@@ -1,7 +1,7 @@
-//! pi0.5: a `PaliGemma` backbone with a Gemma action expert.
+//! pi0.5: a PaliGemma backbone with a Gemma action expert.
 //!
 //! Each camera frame is resized with centred padding to the vision input,
-//! encoded by a `SigLIP` tower and linearly projected to the decoder width.
+//! encoded by a SigLIP tower and linearly projected to the decoder width.
 //! The measured state is normalised, discretised into 256 bins over
 //! `[-1, 1]` and written into the prompt (`Task: ..., State: ...;\nAction: `),
 //! whose token embeddings are scaled by the square root of the width. The
@@ -16,14 +16,6 @@
 //! tanh-GELU gated MLP, rotary positions are split-half with base 10000.
 //! The chunk is integrated from `t = 1` to `t = 0` by forward Euler; the
 //! prefix pass and every step run as one graph.
-
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
 
 use std::path::Path;
 
@@ -90,7 +82,7 @@ pub struct Pi05Dims {
 }
 
 impl Pi05Dims {
-    /// The released network: the named decoder variants and a `SigLIP`
+    /// The released network: the named decoder variants and a SigLIP
     /// so400m tower at `image_size`.
     ///
     /// # Errors
@@ -278,7 +270,7 @@ pub fn discretize_state(state: &[f32]) -> Vec<i32> {
 /// The prompt for an instruction and a discretised state.
 #[must_use]
 pub fn prompt(instruction: &str, bins: &[i32]) -> String {
-    let task = instruction.trim().replace(['_', '\n'], " ");
+    let task = instruction.trim().replace('_', " ").replace('\n', " ");
     let state: Vec<String> = bins.iter().map(i32::to_string).collect();
     format!("Task: {task}, State: {};\nAction: ", state.join(" "))
 }

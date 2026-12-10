@@ -100,33 +100,25 @@ impl RuntimeHost {
     /// # Errors
     /// When the host cannot be confined or started, or refuses the model (for
     /// example because it cannot reach the GPU on a GPU host).
-    ///
-    /// # Panics
-    /// Never in practice: the child is spawned with all three pipes.
-    #[allow(clippy::needless_pass_by_value, reason = "the catalog row is handed over to the host for good; callers build it for this call")]
     pub fn start(spec: &HostSpec, model_id: &str, model_dir: &Path, scratch: &Path, entry: Value) -> Result<Self> {
         std::fs::create_dir_all(scratch)?;
         let mut read_only = spec.read_only.clone();
         read_only.push(model_dir.to_path_buf());
-        read_only.extend(sandbox::runtime_roots());
         let confinement = Confinement {
             read_only,
             scratch: scratch.to_path_buf(),
             devices: sandbox::gpu_devices(),
             loopback: spec.loopback,
-            landlock_only: false,
         };
         let s = scratch.display().to_string();
         let mut environment = vec![
             ("HOME".to_string(), s.clone()),
             ("TMPDIR".to_string(), s),
             ("PATH".to_string(), "/usr/bin:/bin".to_string()),
-            // Set when the machine has an accelerator of any vendor: the
-            // engine must then refuse to load rather than run on the CPU.
+            // Set when the machine has GPU hardware: the engine must then
+            // refuse to load rather than run on the CPU.
             ("PRAECISE_GPU_REQUIRED".to_string(), if confinement.devices.is_empty() { "0" } else { "1" }.to_string()),
         ];
-        // the operator's choice of devices carries through, for every vendor
-        environment.extend(sandbox::selection_env());
         environment.extend(spec.env.iter().cloned());
         let mut child = sandbox::spawn(&confinement, &spec.program, &spec.args, &environment)?;
         let stdin = child.stdin.take().expect("piped");

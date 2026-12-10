@@ -4,17 +4,9 @@
 //! diffusion model and a language model share one device, one allocator and
 //! one CUDA build.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::path::Path;
 use std::ptr;
 
 use llama_cpp_sys_2 as sys;
@@ -48,22 +40,19 @@ impl Drop for Backend {
     }
 }
 
-/// Accelerator hardware present on this host that a ggml backend can drive,
-/// independent of what this build carries. Used to refuse a CPU run on a
-/// machine that has such hardware. Every vendor counts, not NVIDIA and AMD
-/// alone: an Intel, Qualcomm, Ascend or Moore Threads machine is refused the
-/// same way. Hardware no ggml backend reaches (an AMD NPU, a Gaudi card)
-/// does not count, since no build of this crate could use it.
-fn gpu_hardware_present() -> Option<String> {
-    use praecise_hardware::{route, Machine};
-    let machine = Machine::from_env_or_detect().unwrap_or_else(|_| Machine::detect());
-    let drivable: Vec<String> = machine
-        .accelerators()
-        .iter()
-        .filter(|a| !route::ggml_backends(**a).is_empty())
-        .map(ToString::to_string)
-        .collect();
-    if drivable.is_empty() { None } else { Some(drivable.join(",")) }
+/// GPU hardware present on this host, independent of what the build can
+/// drive. Used to refuse a CPU run on a machine that has a GPU.
+fn gpu_hardware_present() -> Option<&'static str> {
+    if Path::new("/proc/driver/nvidia/version").exists() || Path::new("/dev/nvidiactl").exists() {
+        return Some("NVIDIA");
+    }
+    if Path::new("/dev/kfd").exists() {
+        return Some("AMD");
+    }
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return Some("Apple");
+    }
+    None
 }
 
 /// Which device a [`Backend`] runs on.
@@ -131,7 +120,7 @@ impl Backend {
     pub fn select_device(device: Device, cpu_threads: usize) -> Result<Self> {
         if device == Device::Cpu {
             tracing::warn!(
-                gpu_hardware = gpu_hardware_present().as_deref().unwrap_or("none"),
+                gpu_hardware = gpu_hardware_present().unwrap_or("none"),
                 threads = cpu_threads.max(1),
                 "{DEVICE_ENV}=cpu: running on the CPU by explicit request"
             );
@@ -154,16 +143,15 @@ impl Backend {
                 return Ok(Self { raw, name, gpu: true });
             }
         }
-        if let Some(hardware) = gpu_hardware_present() {
-            // CPU, BLAS and ZenDNN run on the processor; RPC is another machine.
+        if let Some(vendor) = gpu_hardware_present() {
             let gpu_backend_built = (0..unsafe { sys::ggml_backend_reg_count() }).any(|i| {
                 let name = unsafe { CStr::from_ptr(sys::ggml_backend_reg_name(sys::ggml_backend_reg_get(i))) };
-                !matches!(name.to_bytes(), b"CPU" | b"BLAS" | b"ZenDNN" | b"RPC")
+                name.to_bytes() != b"CPU" && name.to_bytes() != b"BLAS" && name.to_bytes() != b"RPC"
             });
             return Err(Error::GpuRequired(if gpu_backend_built {
-                format!("accelerator hardware is present ({hardware}) and a GPU backend is built, but it found no usable device (driver or device failure)")
+                format!("{vendor} GPU hardware is present and a GPU backend is built, but it found no usable device (driver or device failure)")
             } else {
-                format!("accelerator hardware is present ({hardware}) but this build has no backend for it")
+                format!("{vendor} GPU hardware is present but this build has no backend for it")
             }));
         }
         Self::cpu(cpu_threads)
@@ -324,7 +312,7 @@ mod backend_tests {
     fn padding_covers_more_rows_than_one_grid_dimension() {
         // A waveform feature map: a few channels over more time steps than a
         // GPU launch holds in one grid dimension.
-        let backend = kernel_backend(8);
+        let backend = Backend::select(8).unwrap();
         let (c, t, pad) = (8usize, 70_000usize, 3usize);
         let mut g = Graph::new(&backend).unwrap();
         let x = g.input(sys::GGML_TYPE_F32, &[c as i64, t as i64]);
@@ -349,7 +337,7 @@ mod backend_tests {
     /// pipelined kernels, with and without a mask.
     #[test]
     fn attention_matches_a_direct_computation_off_the_tile_boundary() {
-        let backend = kernel_backend(8);
+        let backend = Backend::select(8).unwrap();
         let d = 128usize;
         let h = 2usize;
         for (nq, nkv, masked) in [(300usize, 333usize, false), (300, 333, true), (1000, 1037, false), (64, 65, true)] {
@@ -369,7 +357,7 @@ mod backend_tests {
             let vd: Vec<f32> = (0..d * nkv * h).map(|i| half::f16::from_f32(value(i, 3)).to_f32()).collect();
             // A band of visible keys per query, different for every row, so
             // masked keys fall inside, before and after the tiles.
-            let visible = |iq: usize, ik: usize| !masked || !(ik + 7 * iq).is_multiple_of(5) || ik == iq % nkv;
+            let visible = |iq: usize, ik: usize| !masked || (ik + 7 * iq) % 5 != 0 || ik == iq % nkv;
             let md: Vec<f32> =
                 (0..nq * nkv).map(|i| if visible(i / nkv, i % nkv) { 0.0 } else { f32::NEG_INFINITY }).collect();
             g.set_f32(q, &qd);
@@ -407,16 +395,6 @@ mod backend_tests {
             }
             assert!(worst < 5e-3, "{nq} queries over {nkv} keys (masked {masked}): max error {worst}");
         }
-    }
-
-    /// The backend a kernel check runs on: the GPU when this build has a GPU
-    /// backend, and otherwise the CPU, named explicitly. `Backend::select`
-    /// rightly refuses a CPU-only build on a host with GPU hardware, but these
-    /// checks are about the kernels the build carries, and a CPU-only build
-    /// carries the CPU ones.
-    fn kernel_backend(threads: usize) -> Backend {
-        let device = if gpu_backend_built_in() { Device::Auto } else { Device::Cpu };
-        Backend::select_device(device, threads).unwrap()
     }
 
     fn gpu_backend_built_in() -> bool {
@@ -985,7 +963,7 @@ impl Graph {
     pub fn scale_bias(&mut self, a: Tn, s: f32, b: f32) -> Tn {
         Tn(unsafe { sys::ggml_scale_bias(self.ctx, a.0, s, b) })
     }
-    /// `SiLU`.
+    /// SiLU.
     pub fn silu(&mut self, a: Tn) -> Tn {
         Tn(unsafe { sys::ggml_silu(self.ctx, a.0) })
     }
@@ -1097,7 +1075,7 @@ impl Graph {
         let m = mask.map_or(ptr::null_mut(), |m| m.0);
         let t = unsafe { sys::ggml_flash_attn_ext(self.ctx, q.0, k.0, v.0, m, scale, 0.0, 0.0) };
         if f32_scores {
-            unsafe { sys::ggml_prec_set_acc(t, sys::GGML_PREC_F32) };
+            unsafe { sys::ggml_flash_attn_ext_set_prec(t, sys::GGML_PREC_F32) };
         }
         Tn(t)
     }

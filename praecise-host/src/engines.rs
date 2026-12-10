@@ -6,7 +6,7 @@
 //! reserves the model's memory from one [`Budget`] shared by every engine,
 //! and a model that does not fit is refused with [`Error::OverBudget`]. The
 //! budget is the application's own ledger when it keeps one, or a
-//! [`BudgetManager`], which also splits a backend's share (see [`crate::budget`]).
+//! [`FixedBudget`].
 //!
 //! Models of a linked backend ([`Backend::LlamaCpp`]) live in the
 //! application's process: the application loads them itself under a
@@ -45,6 +45,43 @@ pub trait Budget: Send + Sync + std::fmt::Debug {
     fn reserve(&self, model_id: &str, bytes: u64) -> Result<()>;
     /// Give back what `model_id` reserved.
     fn give_back(&self, model_id: &str);
+}
+
+/// A [`Budget`] of a fixed number of bytes.
+#[derive(Debug)]
+pub struct FixedBudget {
+    total: u64,
+    reserved: Mutex<HashMap<String, u64>>,
+}
+
+impl FixedBudget {
+    /// A budget of `total` bytes, none reserved.
+    #[must_use]
+    pub fn new(total: u64) -> Arc<Self> {
+        Arc::new(Self { total, reserved: Mutex::new(HashMap::new()) })
+    }
+
+    /// Bytes not yet reserved.
+    #[must_use]
+    pub fn free(&self) -> u64 {
+        self.total.saturating_sub(self.reserved.lock().values().sum())
+    }
+}
+
+impl Budget for FixedBudget {
+    fn reserve(&self, model_id: &str, bytes: u64) -> Result<()> {
+        let mut r = self.reserved.lock();
+        let free = self.total.saturating_sub(r.values().sum());
+        if bytes > free {
+            return Err(Error::OverBudget { model_id: model_id.to_string(), needed: bytes, free });
+        }
+        r.insert(model_id.to_string(), bytes);
+        Ok(())
+    }
+
+    fn give_back(&self, model_id: &str) {
+        self.reserved.lock().remove(model_id);
+    }
 }
 
 /// Every engine of one application. See the module docs.
@@ -217,11 +254,11 @@ impl Engines {
     pub fn release(&self, model_id: &str, engine: &str) -> bool {
         let released = {
             let mut s = self.state.lock();
-            if s.held.get(model_id).is_none_or(|h| h.engine != engine) {
-                return false;
+            match s.held.get(model_id) {
+                Some(h) if h.engine == engine => {}
+                _ => return false,
             }
-            let Some(held) = s.held.remove(model_id) else { return false };
-            held
+            s.held.remove(model_id).expect("present")
         };
         if released.gpu_bytes > 0 {
             self.budget.give_back(model_id);
@@ -488,7 +525,6 @@ impl HostedModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::budget::BudgetManager;
     use serde_json::json;
 
     const GIB: u64 = 1 << 30;
@@ -496,7 +532,7 @@ mod tests {
 
     #[test]
     fn a_model_is_held_by_one_engine_only() {
-        let budget = BudgetManager::new(10 * GIB);
+        let budget = FixedBudget::new(10 * GIB);
         let engines = Engines::new(budget.clone());
         engines.claim("m", LLAMA_CPP, GIB).unwrap().commit();
         let refused = engines.claim("m", "vllm", GIB).unwrap_err();
@@ -511,7 +547,7 @@ mod tests {
 
     #[test]
     fn claims_share_one_budget() {
-        let budget = BudgetManager::new(10 * GIB);
+        let budget = FixedBudget::new(10 * GIB);
         let engines = Engines::new(budget.clone());
         engines.claim("a", LLAMA_CPP, 6 * GIB).unwrap().commit();
         let refused = engines.claim("b", "sglang", 5 * GIB).unwrap_err();
@@ -524,7 +560,7 @@ mod tests {
 
     #[test]
     fn an_uncommitted_claim_is_given_back() {
-        let budget = BudgetManager::new(GIB);
+        let budget = FixedBudget::new(GIB);
         let engines = Engines::new(budget.clone());
         {
             let _claim = engines.claim("m", LLAMA_CPP, GIB).unwrap();
@@ -536,7 +572,7 @@ mod tests {
 
     #[test]
     fn serving_llama_cpp_in_a_host_is_refused() {
-        let engines = Engines::new(BudgetManager::new(GIB));
+        let engines = Engines::new(FixedBudget::new(GIB));
         let env = EngineEnv { kind: LLAMA_CPP.into(), root: "/x".into(), program: "p".into(), args: Vec::new(), digest: String::new(), loopback: false };
         assert!(engines.serve("m", &env, Path::new("/x"), Path::new("/x"), json!({}), 0).is_err());
         assert!(engines.holder("m").is_none());

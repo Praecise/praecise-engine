@@ -1138,23 +1138,7 @@ impl MtmdContext {
         }
         let info = unsafe { llama_cpp_sys_2::mtmd_gen_audio_get_info(self.context.as_ptr()) };
         let rate = u32::try_from(info.sample_rate).map_err(|_| MtmdGenAudioError::Step(info.sample_rate))?;
-        // one decoder state for the whole stream; a fresh state is the cold start
-        let state = unsafe {
-            llama_cpp_sys_2::mtmd_gen_state_init(
-                self.context.as_ptr(),
-                llama_cpp_sys_2::mtmd_gen_state_params_default(),
-            )
-        };
-        if state.is_null() {
-            return Err(MtmdGenAudioError::Step(-1));
-        }
-        struct StateGuard(*mut llama_cpp_sys_2::mtmd_gen_state);
-        impl Drop for StateGuard {
-            fn drop(&mut self) {
-                unsafe { llama_cpp_sys_2::mtmd_gen_state_free(self.0) };
-            }
-        }
-        let state = StateGuard(state);
+        let mut state: Vec<u8> = Vec::new();
         let mut pcm = Vec::new();
         for chunk in codes.chunks(per_frame * window) {
             let mut frames = chunk.to_vec();
@@ -1162,14 +1146,21 @@ impl MtmdContext {
             inp.type_ = llama_cpp_sys_2::MTMD_GEN_PROCESS_TYPE_GEN_WAV;
             inp.codes = frames.as_mut_ptr();
             inp.n_codes = frames.len();
+            inp.state_data = if state.is_empty() { std::ptr::null() } else { state.as_ptr().cast() };
+            inp.state_size = state.len();
             let mut out: llama_cpp_sys_2::mtmd_gen_out = unsafe { std::mem::zeroed() };
-            let code = unsafe { llama_cpp_sys_2::mtmd_gen_audio_process(self.context.as_ptr(), state.0, &raw const inp, &raw mut out) };
+            let code = unsafe { llama_cpp_sys_2::mtmd_gen_audio_process(self.context.as_ptr(), &raw const inp, &raw mut out) };
             if code != 0 {
                 return Err(MtmdGenAudioError::Step(code));
             }
             if !out.audio.is_null() && out.n_samples > 0 {
                 pcm.extend_from_slice(unsafe { slice::from_raw_parts(out.audio, out.n_samples) });
             }
+            state = if out.state_data.is_null() {
+                Vec::new()
+            } else {
+                unsafe { slice::from_raw_parts(out.state_data.cast::<u8>(), out.state_size) }.to_vec()
+            };
         }
         Ok((rate, pcm))
     }
@@ -1290,21 +1281,12 @@ impl MtmdGenAudio {
             seq_id: 0,
             prompt: self.text.as_ptr(),
             prompt_len: input.text.len(),
-            n_past: 0,
-            out_mode: llama_cpp_sys_2::MTMD_HELPER_GEN_AUDIO_OUT_AUTO,
             speaker_ref: input.speaker_reference.map_or(std::ptr::null_mut(), |b| b.bitmap.as_ptr()),
-            speaker_ref_text: std::ptr::null(),
             lang: self.language.as_ref().map_or(std::ptr::null(), |l| l.as_ptr()),
             top_k: input.top_k,
             top_p: input.top_p,
-            temp: -1.0, // the model's default frame temperature
             seed: input.seed,
             out_type: llama_cpp_sys_2::MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM,
-            speed: 1.0,      // the model's own pace
-            loudness: 0.0,   // the model's own loudness
-            cfg_scale: 0.0,  // the model's own guidance
-            flow_steps: 0,   // the model's own solver steps
-            stream: false,
         };
         match unsafe { llama_cpp_sys_2::mtmd_helper_gen_audio_set_input(self.ptr.as_ptr(), &raw const inp) } {
             0 => Ok(()),
@@ -1334,21 +1316,12 @@ impl MtmdGenAudio {
             seq_id: 0,
             prompt: std::ptr::null(),
             prompt_len: 0,
-            n_past: 0,
-            out_mode: llama_cpp_sys_2::MTMD_HELPER_GEN_AUDIO_OUT_AUTO,
             speaker_ref: std::ptr::null_mut(),
-            speaker_ref_text: std::ptr::null(),
             lang: std::ptr::null(),
             top_k: cond.top_k,
             top_p: cond.top_p,
-            temp: -1.0, // the model's default frame temperature
             seed: cond.seed,
             out_type: llama_cpp_sys_2::MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM,
-            speed: 1.0,      // the model's own pace
-            loudness: 0.0,   // the model's own loudness
-            cfg_scale: 0.0,  // the model's own guidance
-            flow_steps: 0,   // the model's own solver steps
-            stream: false,
         };
         let c = llama_cpp_sys_2::mtmd_helper_gen_audio_cond {
             tokens: tokens.as_ptr(),

@@ -9,13 +9,6 @@
 //! releases store it, the sinusoidal flow-matching time embedding, the
 //! forward-Euler sampler schedule and the aspect-preserving image resize.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use std::path::Path;
 
 use crate::error::{Error, Result};
@@ -142,7 +135,7 @@ impl FeatureNorm {
     }
 
     fn check(&self, x: &[f32]) -> Result<()> {
-        if self.mode != NormMode::Identity && !x.len().is_multiple_of(self.lo.len().max(1)) {
+        if self.mode != NormMode::Identity && x.len() % self.lo.len().max(1) != 0 {
             return Err(Error::Request(format!("{} values do not divide into rows of {}", x.len(), self.lo.len())));
         }
         Ok(())
@@ -190,7 +183,7 @@ impl FeatureNorm {
                     NormMode::MinMax | NormMode::Quantiles | NormMode::Quantile10 => {
                         let den = hi - lo;
                         let den = if den == 0.0 { self.eps } else { den };
-                        f32::midpoint(v, 1.0) * den + lo
+                        (v + 1.0) / 2.0 * den + lo
                     }
                 }
             })

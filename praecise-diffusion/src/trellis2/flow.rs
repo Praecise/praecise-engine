@@ -5,15 +5,6 @@
 //! image features, and a GELU feed-forward, all modulated by one shared
 //! timestep projection plus a learned per-block offset.
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
-)]
-
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
@@ -90,7 +81,7 @@ impl FlowConfig {
         if !self.share_mod {
             return Err(Error::Config("flow transformer without a shared modulation is not implemented".into()));
         }
-        if self.num_heads == 0 || !self.model_channels.is_multiple_of(self.num_heads) || !self.head_dim().is_multiple_of(2) {
+        if self.num_heads == 0 || self.model_channels % self.num_heads != 0 || self.head_dim() % 2 != 0 {
             return Err(Error::Config("flow transformer heads do not divide the width into even head widths".into()));
         }
         if self.head_dim() / 2 / 3 == 0 {
@@ -225,7 +216,7 @@ impl FlowModel {
         if x.len() != n * cfg.in_channels {
             return Err(Error::Request(format!("flow input holds {} values for {n} tokens of {}", x.len(), cfg.in_channels)));
         }
-        if cond.is_empty() || !cond.len().is_multiple_of(cfg.cond_channels) {
+        if cond.is_empty() || cond.len() % cfg.cond_channels != 0 {
             return Err(Error::Request("image features do not match the condition width".into()));
         }
         let lc = cond.len() / cfg.cond_channels;
