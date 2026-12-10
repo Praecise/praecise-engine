@@ -1,4 +1,7 @@
-# Decide evaluation set
+# Praecise Decision evaluation set
+
+The set behind Praecise Decision (praecise.com/models/decision). The directory, the file names and
+the `decide` call keep their names.
 
 `decide-eval-v1.json`: 152 typed questions with a known answer, for measuring
 `praecise_runtime::decide` on a real model (`praecise-runtime/examples/decide_eval.rs`).

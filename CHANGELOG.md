@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Changed
+- The typed-decision family is named Praecise Decision on Praecise's pages (praecise.com/models/decision; the old /models/decide address points there). `decide`, `evals/decide/` and `decide_eval` keep their names.
+
 ### Fixed
 
 - praecise-train: `grpo_raises_a_verifiable_reward` rewarded a token the seeded test policy
