@@ -3,7 +3,7 @@
 Engine-side primitives for checking that a node ran a stage of a model the way
 it said. Module `praecise_runtime::attestation`. No network code and no payment
 logic: sending records, challenging nodes and any penalties belong to the
-network layer (Tenzro).
+network layer that uses it.
 
 ## What is built
 
@@ -67,7 +67,7 @@ same way; the sampled token is not covered.
 
 A stage with KV state must hold the earlier positions before a replay at
 `pos0 > 0`; `verify_stage` only calls `forward`. Economics (sampling rate
-versus cost, penalties) are left to Tenzro.
+versus cost, penalties) are left to that network layer.
 
 ## Tests
 
@@ -82,7 +82,7 @@ a placeholder for the Spark.
 1. Same-GPU replay determinism: one Ergo stage (10:11) attested once and
    replayed 100 times with `Exact`; report matches out of 100.
 2. Cross-process replay on the Ergo stage chain: produce in one process, replay
-   in another (the tenzro-stage layout), `Exact`; then inject a one-bit change
+   in another (the two-process stage layout), `Exact`; then inject a one-bit change
    and confirm `Mismatch` at the right index.
 3. Replay cost against the stage's original cost, for the cost of verifying 1
    in N calls.

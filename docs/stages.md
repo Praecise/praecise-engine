@@ -20,8 +20,8 @@ nodes runs the model, each stage passing the hidden state to the next.
 
 - Stages of layers 10:11, 0:1 (with embedding) and 62:63 (with head) are
   bit-exact against the full model; top-5 logits identical.
-- Two stage processes (layers 10:11 and 12:13) chained over iroh in the Tenzro
-  `tenzro-stage` crate: output bit-exact against the full model. Per-hop
+- Two stage processes (layers 10:11 and 12:13) chained over iroh in a separate
+  stage crate: output bit-exact against the full model. Per-hop
   overhead about 20 ms for a 61-row chunk (61 x 32 KB, about 1.95 MB), measured
   between two processes on one machine, so not a WAN figure.
 - Decode 8.3 ms per layer with all experts resident.
