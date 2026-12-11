@@ -1,0 +1,23 @@
+{
+  "adapter_sha256": "12c90aa5740d7b1953bb874a93da260749786efae30eaf77152bd2da49310f89",
+  "alpha": 32.0,
+  "base_model": "/srv/build/praecise-models-1211/models/qwen3-embedding-0.6b-f16.gguf",
+  "base_model_sha256": "421a27e58d165478cc7acb984a688c2aa41404968b0203e7cd743ece44c54340",
+  "batch": 16,
+  "gpu": true,
+  "lr": 0.00009999999747378752,
+  "n_ctx": 384,
+  "pairs": 2022,
+  "pairs_sha256": "43d795b1b2fed46b3326a4cabebc271ee8586230c6b6e858367fd7a3c4e933d8",
+  "rank": 16,
+  "secs": 876.021073424,
+  "seed": 1211,
+  "steps": 300,
+  "targets": [
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_output.weight"
+  ],
+  "temperature": 0.05
+}

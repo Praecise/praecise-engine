@@ -1,0 +1,8 @@
+base             nDCG@10 0.780 [0.736, 0.821]  Recall@5 0.877  MRR@10 0.734  (219 queries, 2440 passages)
+fine-tuned       nDCG@10 0.691 [0.644, 0.739]  Recall@5 0.804  MRR@10 0.633  (219 queries, 2440 passages)
+strong baseline  nDCG@10 0.805 [0.758, 0.848]  Recall@5 0.872  MRR@10 0.780  (219 queries, 2440 passages)
+FT - base nDCG@10 -0.089 [-0.131, -0.048]; FT - strong -0.114 [-0.169, -0.060]
+MISSED 1. FT nDCG@10 >= base + 0.030 and the paired interval of the difference above 0
+MISSED 2. FT nDCG@10 >= strong baseline
+MISSED 3. FT Recall@5 >= base
+VERDICT: misses its bar: stays unreleased
