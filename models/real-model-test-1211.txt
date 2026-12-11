@@ -1,0 +1,15 @@
+loss 13.3382 -> 0.3280
+1000 prompts, max |served - trained| log-prob 0e0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1795.58s
+llama_model_loader: - kv  41:                          general.file_type u32              = 2
+print_info: model params          = 4.02 B
+04944af8828f54856ea00a68a21bb5dd5f02875f39b71b07a0ad92c760b3bfb6
+
+# Praecise Train real-model LoRA test (praecise-train/tests/real_model.rs), first recorded run, 11 Dec 2026, spark (GB10, ARM CPU, capped unit 8 CPUs 24 GB)
+# PASS: Qwen3-4B-Instruct-2507 requantized to Q4_0 (from the Q4_K_M above, --allow-requantize; tests mechanics, not quality),
+#   30 LoRA SFT steps (rank 8, q and v), loss 13.34 -> 0.33 inside the 0.25 band of the independent PyTorch reference
+#   (fixture tests/fixtures/sft_reference/qwen3-4b-instruct-2507-q4_0.txt, made by tests/reference/sft_reference.py);
+#   exported adapter served by the engine equals the trainer on 1,000 prompts: max |log-prob difference| = 0. 30 min.
+# FAIL (precondition, not training): Qwen3-0.6B (file with the existing fixture) and the Q4_K_M 4B fail at line 75 on
+#   this ARM CPU: Q4_K weights are not repacked there, so the "trainer on repacked weights is refused" check has nothing
+#   to refuse. The check assumes a CPU that repacks the model's quant type.
