@@ -1,0 +1,24 @@
+{
+  "adapter_sha256": "068cd538c2d123bd88bd88144aef3f26c1b1773aa2331a4a35f97103f93de38b",
+  "alpha": 32.0,
+  "arch": "qwen3",
+  "base_model": "qwen3-4b-instruct-2507-q4_k_m.gguf",
+  "base_model_sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+  "batch": 8,
+  "gpu": true,
+  "lr": 0.00019999999494757503,
+  "n_ctx": 512,
+  "rank": 16,
+  "secs": 1624.672831729,
+  "seed": 1211,
+  "skipped_too_long": 0,
+  "steps": 600,
+  "targets": [
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_output.weight"
+  ],
+  "train_file_sha256": "58534fa26e9f3de128c4ffd7d1083809b1d0b4f6b7e82ea64690fffa45efe665",
+  "train_items": 4272
+}

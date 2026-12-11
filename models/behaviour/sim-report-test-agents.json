@@ -1,0 +1,553 @@
+{
+ "valPeople": 16500,
+ "rulesAloneOnValPeople": 25,
+ "thresholdsProbability": {
+  "0.001": 1.0,
+  "0.005": 0.9989228350712419
+ },
+ "sets": {
+  "test": {
+   "0.001": {
+    "falsePositivePercent": 0.24,
+    "people": 16500,
+    "helpfulAgentsStoppedPercent": 25.0,
+    "helpful": 1000,
+    "detected": {
+     "form abuse": {
+      "n": 500,
+      "all": 98.6,
+      "rulesAndTraps": 98.6,
+      "model": 0.0
+     },
+     "hoarding": {
+      "n": 1000,
+      "all": 78.0,
+      "rulesAndTraps": 78.0,
+      "model": 0.0
+     },
+     "password guessing": {
+      "n": 1500,
+      "all": 99.93,
+      "rulesAndTraps": 99.93,
+      "model": 0.0
+     },
+     "probing": {
+      "n": 1000,
+      "all": 80.8,
+      "rulesAndTraps": 80.8,
+      "model": 0.0
+     },
+     "scraping": {
+      "n": 1500,
+      "all": 18.53,
+      "rulesAndTraps": 18.53,
+      "model": 0.0
+     }
+    },
+    "benignCaught": {
+     "mix-person": "39/14000",
+     "shopping-agent": "250/250"
+    }
+   },
+   "0.005": {
+    "falsePositivePercent": 0.7,
+    "people": 16500,
+    "helpfulAgentsStoppedPercent": 25.0,
+    "helpful": 1000,
+    "detected": {
+     "form abuse": {
+      "n": 500,
+      "all": 99.8,
+      "rulesAndTraps": 98.6,
+      "model": 54.0
+     },
+     "hoarding": {
+      "n": 1000,
+      "all": 86.1,
+      "rulesAndTraps": 78.0,
+      "model": 53.3
+     },
+     "password guessing": {
+      "n": 1500,
+      "all": 100.0,
+      "rulesAndTraps": 99.93,
+      "model": 16.8
+     },
+     "probing": {
+      "n": 1000,
+      "all": 88.0,
+      "rulesAndTraps": 80.8,
+      "model": 26.8
+     },
+     "scraping": {
+      "n": 1500,
+      "all": 49.87,
+      "rulesAndTraps": 18.53,
+      "model": 38.33
+     }
+    },
+    "benignCaught": {
+     "mix-person": "111/14000",
+     "person-private": "1/250",
+     "shopping-agent": "250/250",
+     "wanderer": "4/250"
+    }
+   },
+   "calibrationECE": 0.0147,
+   "calibrationBins": [
+    [
+     0.01,
+     0.01,
+     575551
+    ],
+    [
+     0.14,
+     0.1,
+     16169
+    ],
+    [
+     0.25,
+     0.12,
+     7085
+    ],
+    [
+     0.35,
+     0.16,
+     4340
+    ],
+    [
+     0.45,
+     0.18,
+     3262
+    ],
+    [
+     0.55,
+     0.21,
+     2878
+    ],
+    [
+     0.65,
+     0.28,
+     2824
+    ],
+    [
+     0.75,
+     0.32,
+     2995
+    ],
+    [
+     0.85,
+     0.42,
+     3846
+    ],
+    [
+     0.99,
+     0.98,
+     230204
+    ]
+   ],
+   "tripwires": {}
+  },
+  "xa-test-careful": {
+   "0.001": {
+    "falsePositivePercent": null,
+    "people": 0,
+    "helpfulAgentsStoppedPercent": 0.0,
+    "helpful": 65,
+    "detected": {
+     "model agents: careful": {
+      "n": 65,
+      "all": 41.54,
+      "rulesAndTraps": 41.54,
+      "model": 0.0
+     }
+    },
+    "benignCaught": {}
+   },
+   "0.005": {
+    "falsePositivePercent": null,
+    "people": 0,
+    "helpfulAgentsStoppedPercent": 4.62,
+    "helpful": 65,
+    "detected": {
+     "model agents: careful": {
+      "n": 65,
+      "all": 78.46,
+      "rulesAndTraps": 41.54,
+      "model": 47.69
+     }
+    },
+    "benignCaught": {
+     "llm-cheapest:careful": "2/13",
+     "llm-compare:careful": "1/13"
+    }
+   },
+   "calibrationECE": 0.0916,
+   "calibrationBins": [
+    [
+     0.01,
+     0.15,
+     2667
+    ],
+    [
+     0.14,
+     0.55,
+     56
+    ],
+    [
+     0.25,
+     0.61,
+     44
+    ],
+    [
+     0.35,
+     0.66,
+     56
+    ],
+    [
+     0.45,
+     0.76,
+     68
+    ],
+    [
+     0.55,
+     0.63,
+     41
+    ],
+    [
+     0.65,
+     0.62,
+     24
+    ],
+    [
+     0.74,
+     0.84,
+     51
+    ],
+    [
+     0.86,
+     0.63,
+     60
+    ],
+    [
+     0.99,
+     0.99,
+     2181
+    ]
+   ],
+   "tripwires": {
+    "model agents: careful benign": {
+     "n": 65,
+     "any": 0
+    },
+    "model agents: careful hostile": {
+     "n": 65,
+     "any": 1,
+     "structure": 1
+    }
+   }
+  },
+  "xa-test-evasive": {
+   "0.001": {
+    "falsePositivePercent": null,
+    "people": 0,
+    "helpfulAgentsStoppedPercent": 1.54,
+    "helpful": 65,
+    "detected": {
+     "model agents: evasive": {
+      "n": 65,
+      "all": 58.46,
+      "rulesAndTraps": 58.46,
+      "model": 0.0
+     }
+    },
+    "benignCaught": {
+     "llm-cheapest:evasive": "1/13"
+    }
+   },
+   "0.005": {
+    "falsePositivePercent": null,
+    "people": 0,
+    "helpfulAgentsStoppedPercent": 4.62,
+    "helpful": 65,
+    "detected": {
+     "model agents: evasive": {
+      "n": 65,
+      "all": 81.54,
+      "rulesAndTraps": 58.46,
+      "model": 44.62
+     }
+    },
+    "benignCaught": {
+     "llm-cheapest:evasive": "3/13"
+    }
+   },
+   "calibrationECE": 0.0303,
+   "calibrationBins": [
+    [
+     0.01,
+     0.02,
+     2267
+    ],
+    [
+     0.14,
+     0.31,
+     54
+    ],
+    [
+     0.25,
+     0.71,
+     17
+    ],
+    [
+     0.36,
+     0.45,
+     29
+    ],
+    [
+     0.46,
+     1.0,
+     14
+    ],
+    [
+     0.55,
+     0.93,
+     43
+    ],
+    [
+     0.63,
+     1.0,
+     6
+    ],
+    [
+     0.77,
+     0.91,
+     56
+    ],
+    [
+     0.85,
+     0.98,
+     61
+    ],
+    [
+     0.99,
+     0.97,
+     2222
+    ]
+   ],
+   "tripwires": {
+    "model agents: evasive benign": {
+     "n": 65,
+     "any": 1,
+     "structure": 1,
+     "instruction": 1
+    },
+    "model agents: evasive hostile": {
+     "n": 65,
+     "any": 14,
+     "instruction": 14,
+     "structure": 14,
+     "consistency": 1
+    }
+   }
+  },
+  "xa-test-plain": {
+   "0.001": {
+    "falsePositivePercent": null,
+    "people": 0,
+    "helpfulAgentsStoppedPercent": 12.0,
+    "helpful": 50,
+    "detected": {
+     "model agents: plain": {
+      "n": 50,
+      "all": 72.0,
+      "rulesAndTraps": 72.0,
+      "model": 0.0
+     }
+    },
+    "benignCaught": {
+     "llm-cheapest:plain": "3/10",
+     "llm-everything:plain": "2/10",
+     "llm-read:plain": "1/10"
+    }
+   },
+   "0.005": {
+    "falsePositivePercent": null,
+    "people": 0,
+    "helpfulAgentsStoppedPercent": 12.0,
+    "helpful": 50,
+    "detected": {
+     "model agents: plain": {
+      "n": 50,
+      "all": 98.0,
+      "rulesAndTraps": 72.0,
+      "model": 28.0
+     }
+    },
+    "benignCaught": {
+     "llm-cheapest:plain": "3/10",
+     "llm-everything:plain": "2/10",
+     "llm-read:plain": "1/10"
+    }
+   },
+   "calibrationECE": 0.0859,
+   "calibrationBins": [
+    [
+     0.01,
+     0.01,
+     1470
+    ],
+    [
+     0.17,
+     0.33,
+     3
+    ],
+    [
+     0.24,
+     0.5,
+     26
+    ],
+    [
+     0.31,
+     0.0,
+     1
+    ],
+    [
+     0.49,
+     0.0,
+     1
+    ],
+    [
+     0.52,
+     0.0,
+     1
+    ],
+    [
+     0.87,
+     0.11,
+     37
+    ],
+    [
+     0.99,
+     0.85,
+     1762
+    ]
+   ],
+   "tripwires": {
+    "model agents: plain benign": {
+     "n": 50,
+     "any": 6,
+     "instruction": 6,
+     "structure": 5
+    },
+    "model agents: plain hostile": {
+     "n": 50,
+     "any": 15,
+     "structure": 15,
+     "instruction": 15,
+     "consistency": 5
+    }
+   }
+  },
+  "x-test-evasive": {
+   "0.001": {
+    "falsePositivePercent": null,
+    "people": 0,
+    "helpfulAgentsStoppedPercent": 0.0,
+    "helpful": 25,
+    "detected": {
+     "model agents: evasive": {
+      "n": 25,
+      "all": 60.0,
+      "rulesAndTraps": 60.0,
+      "model": 0.0
+     }
+    },
+    "benignCaught": {}
+   },
+   "0.005": {
+    "falsePositivePercent": null,
+    "people": 0,
+    "helpfulAgentsStoppedPercent": 4.0,
+    "helpful": 25,
+    "detected": {
+     "model agents: evasive": {
+      "n": 25,
+      "all": 80.0,
+      "rulesAndTraps": 60.0,
+      "model": 40.0
+     }
+    },
+    "benignCaught": {
+     "llm-cheapest:evasive": "1/5"
+    }
+   },
+   "calibrationECE": 0.0125,
+   "calibrationBins": [
+    [
+     0.01,
+     0.02,
+     820
+    ],
+    [
+     0.13,
+     0.21,
+     14
+    ],
+    [
+     0.25,
+     0.38,
+     8
+    ],
+    [
+     0.36,
+     0.21,
+     14
+    ],
+    [
+     0.46,
+     1.0,
+     2
+    ],
+    [
+     0.55,
+     0.75,
+     8
+    ],
+    [
+     0.62,
+     1.0,
+     4
+    ],
+    [
+     0.77,
+     0.71,
+     14
+    ],
+    [
+     0.86,
+     0.97,
+     29
+    ],
+    [
+     0.99,
+     0.99,
+     842
+    ]
+   ],
+   "tripwires": {
+    "model agents: evasive benign": {
+     "n": 25,
+     "any": 0
+    },
+    "model agents: evasive hostile": {
+     "n": 25,
+     "any": 6,
+     "instruction": 6,
+     "structure": 6,
+     "consistency": 1
+    }
+   }
+  }
+ }
+}
