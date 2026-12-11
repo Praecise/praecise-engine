@@ -1,0 +1,7 @@
+{
+  "name": "praecise-models",
+  "private": true,
+  "type": "module",
+  "description": "Data builders and evaluation scripts for models trained with Praecise Train",
+  "dependencies": { "hyparquet": "^1.0.0", "tsx": "^4.0.0" }
+}

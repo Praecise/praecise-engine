@@ -1,0 +1,219 @@
+0	which file must be exported for reranker and embedder checkpoints and must it be reproducible
+1	tests for the concurrency sweep knee detection without a model
+2	can the reranker score pairs that include pictures or video frames
+3	what latency numbers are missing from the first throughput benchmark
+4	how does the converter recognise a vision-language reranker checkpoint
+5	is an image treated as a one-frame video in the video model encoder path
+6	research ideas from papers that were not measured on our own machines
+7	why did rejecting callers with retry_after break the existing queue
+8	shared prefix KV cache store status, built but not benchmarked
+9	why does deadline-based admission refuse almost all requests on a slow decoder
+10	hardware and llama.cpp version used for the GPU run on the Spark
+11	is the engine backend-agnostic across vLLM SGLang and TensorRT-LLM
+12	separate prefill and decode rate estimates in the admission cost model
+13	calibration error before and after temperature fitting on the small Gemma model
+14	memory residency is the binding constraint when serving a video DiT next to an LLM
+15	answer typed questions without generating text using letter label log-probabilities
+16	memory ledger for the whole serving set of video model and LLM
+17	how option order rotation removes letter position bias
+18	FLUX 3 flow transformer with per-token timesteps used by action models
+19	open questions about the distilled model's flow-map time grid
+20	what diffusion does not share with LLM serving such as speculative decode and KV cache
+21	differences from the reference diffusers code: noise, prompt upsampler, safety checker
+22	plan to extract a core crate from the runtime without changing behaviour
+23	order flip rate with and without rotation for the Qwen 4B GPU decision run
+24	test that one long generation does not make later short requests look slow
+25	native expert store roadmap is planned and not measured
+26	why did the decide evaluation fail on Inkling 2 Mini with recurrent layers
+27	order flip rates for E2B E4B and 12B before and after rotation
+28	which video models does the repository host and how
+29	what the 30 second interactive budget now buys after the admission change
+30	request shape of the typed decision API with state model and questions
+31	what does LlmGate check before a generation counts as completed
+32	text encoder layers taken from Qwen3-VL-4B in the FLUX 3 Klein pipeline
+33	where does the latency threshold fall on GB10, is it measured
+34	fit a temperature and abstain when confidence is low in decide
+35	benchmark your own workload, things that change throughput results
+36	cosine agreement for long video inputs in the embedding check
+37	inventory of existing batch throughput tests before building anything
+38	measure per-expert routing skew before allocating bits in MoE quantisation
+39	parity stages for the transformer and autoencoder against the reference
+40	prompt template the converter writes for vision-language rerankers
+41	which FLUX 3 Image Klein variants and precisions are wanted
+42	replica topology versus tensor parallelism on a single GB10
+43	cost of rotation in decide and readout position on the 12B model
+44	what was measured on Gemma 4 for typed decisions: accuracy, flips, calibration
+45	check whether a custom domain of a deployment answers
+46	API rate limits per token and number of previews per deployment
+47	see what scopes and deployments my token carries
+48	getting started: first API call to Praecise Cloud
+49	error when a deployment name is already taken
+50	how to verify ownership of my own domain with a TXT record
+51	list files in storage page by page and delete many by prefix
+52	where are secrets and settings kept so a deploy does not overwrite them
+53	read the last log lines of a deployment and the audit trail
+54	upload a file up to 100 MB and get its address back
+55	temporary signed link to a private file and uploading files larger than 100 MB
+56	MCP tools for previews and their required scopes
+57	error response format with a message for people and a code for programs
+58	difference between member and owner roles and token scopes
+59	what happens when the token cannot see a deployment, 404
+60	connect an agent to Praecise Cloud over Model Context Protocol with a bearer token
+61	allow verified agents setting on a Shield site, off by default
+62	error when every model supplier failed and nothing was charged
+63	attach a database or bucket to a deployment, which scope is needed
+64	S3 environment keys set when storage is attached and the public files base
+65	MCP client configuration and how refusals show up as isError results
+66	start a deploy and follow the job until it finishes
+67	can I read back an environment value after setting it
+68	approve or stop requests from verified agents that ask every time
+69	one file store per deployment for images video and documents
+70	create a verified agent in the console, access by invitation
+72	every organisation will gain agents as a new class of colleague
+73	stablecoin issuer rules under MiCA in the EU for agent payments
+74	Agent Payments Protocol mandates recording user permission
+75	how Praecise Cloud relates to Metal and the rest of the suite
+76	mailboxes for people, agents and machines as equal correspondents
+77	automated traffic passed human traffic on the web in 2026
+78	question executives should ask before delegating work to agents
+79	who authorised the payment when an agent pays instead of a person
+80	searchable record of everything agents and people said in the inbox
+81	how Praecise Inbox connects with Cloud and Rivier
+82	deploy from source without a Dockerfile, Node Python and static sites
+83	Hong Kong stablecoin issuer licences granted in 2026
+84	EU AI Act Article 12 automatic logging for high-risk systems
+85	Praecise Inbox as identity and audit layer for agents, who is it for
+86	software written as agents rather than applications in the next decade
+87	agents acting through a staff member's borrowed credentials
+88	human traffic falling in retail and software sectors because of crawlers
+89	who should use Praecise Cloud: teams with an agent but no infrastructure
+90	design the agent event record first, advice for CTOs
+91	card network tokens and known agent programmes for agent purchases
+92	managed Postgres vectors time series and object storage for agents
+93	fast balanced and best model tiers instead of a hard-coded model id
+94	treat agents as services built from source, supervised and reversible
+95	agents now the fastest-growing part of automated traffic, not crawlers
+96	why an agent should have its own address on the business domain
+97	policy recommendation: delegated payments should carry evidence of the delegation
+98	logging duties that a person can check: complete, attributable, retained
+99	Singapore IMDA guidance on bounding agent risks upfront
+100	thousands of public MCP servers and MCP under the Agentic AI Foundation
+101	Digital Omnibus on AI changed when obligations apply
+102	the gap between permission protocols and spending limits with a record
+103	x402 using HTTP 402 Payment Required for machine payments
+104	logs treated as an afterthought for auditors rather than part of the design
+105	where Praecise fits: hardware it operates, Cloud and Inbox
+106	traces of one agent scattered across many systems' logs with no shared identity
+107	agent email inside one organisation instead of bulk outbound sending
+108	record spanning email, messaging channels and voice
+109	forecast that many agentic AI projects will be cancelled by 2027
+110	NIST AI Risk Management Framework and other voluntary standards on records
+111	running an agent in production needs restarts, certificates and a database
+112	placing a chat widget or banner on an app with one batched approval per layer
+114	what the payments partner exposes over its MCP server tools
+115	organization logo in document emails and pre-send check messages
+116	programmable call flows and phone number purchases removed from Rivier
+117	shadcn component set update plan in the Rivier design language
+118	payment tools for agents only to allow-listed payees under a low cap
+119	marketing tracking check route and tool
+120	MusicBrainz field names that were not verified by a live call
+122	video HLS packaging and speech to text worker with scoped credentials
+123	what a lawyer should check in the privacy notice under UK GDPR
+124	commitments kernel for time, stock, seat and night pools
+125	map provider behind one interface, never named to visitors
+126	one script guard for every website language
+127	scripts to find unused files and print route coverage
+128	assistant orchestrator event schema with thread id and sequence numbers
+129	managed service on top of the headless platform using the same keys and meters
+130	PRAECISE_CLOUD_MODELS switch: what happens when models are off in Rivier
+131	risks of holding guest identity document numbers and mitigation
+132	customers see their address in plain terms, never platform internals
+133	where do users sign in to Rivier, is there a sign-in page
+134	Rivier does not choose between Stripe and Bridge in rules
+135	scope switcher between organisation and project in the header
+136	organisation billing uses Praecise organisations and roles
+137	phone and chat agent tools for availability, quote, hold and book
+138	mail sent when a person is added to an organisation or project
+139	booking and buy button embeds in the widgets gallery
+140	is Rivier headless for shop catalogue, checkout and orders
+141	set up Sign in with Salesforce connected app callback and scopes
+142	agents by kind and pausing agents when the plan is downgraded
+143	new booking drawer from the side, full width on small screens
+144	generic meter registry and cost ledger beside resource usage
+145	Google Merchant Center connector tested against a mock
+146	how occupancy revenue numbers are computed for lodging
+147	customer password rules: 15 character minimum and breached password check
+148	Praecise holds people and organisations, Rivier adds one thin link
+149	webhook address policy enforced on the connected socket to block rebinding
+150	plain-text llms.txt guide for agents and error hint field
+151	which people Rivier names to the payments partner for onboarding
+152	configuration for Praecise sign-in client secret and redirect URI
+153	industry presets and service cards with switches on the services tab
+154	browser site audit runs in a confined container, unset means no check
+155	record the TikTok sandbox review video steps
+156	video without a new supplier, install ffmpeg in the API image
+157	catalogue facts reach agents through product memory items
+158	pinned Stripe API version on every request
+159	read-only check of linked workspaces, domains and mailbox counts
+160	comparison with HubSpot Breeze on multi-turn design
+161	product information management with agent enrichment proposals
+162	first narrow slice of the property management system
+163	e-invoicing Factur-X and EN 16931 mandate dates by country
+164	component inventory statuses: current, slice N, kept
+165	trial includes every module under a fair-use cap
+166	new post blocks: button, bookmark, toggle and audio
+167	Pinterest sign-in for boards, pins and ad account
+168	learnings from closed marketing plans shown in new plans
+169	honest ledger of breakthrough versus wrapper features
+170	coder builds apps like customer portals and dashboards, not only websites
+171	what is genuinely new in agent commerce in 2026: UCP, ACP, MCP endpoints
+172	alignment audit run before push
+173	Stripe live account setup and webhook endpoint for billing
+174	default retention periods for billing and support records in legal pages
+175	checkout created from a cart with discounts, shipping and tax lines
+176	reservation states in the Mews Connector API
+177	coverage matrix for replay, watch and service desk
+178	group blocks, rooming lists and revenue manager slices
+179	refunds approved by a person before any money moves
+180	translation through the model gateway counted as model tokens
+181	billing notices sent through the platform mail service identity
+184	give a phone number from Inbox to a Rivier project
+185	PaymentsProvider interface implemented by the payments partner and Stripe
+186	Spotify ads API version and campaign endpoints verified
+187	usage limit refusals and overage error codes
+188	S3-compatible storage connector without the AWS SDK
+189	Praecise sign-in with authorization code and PKCE flow
+190	billing routes for usage, plans and trial not yet deployed
+191	Buffer content calendar queue and drafts screen
+192	chat widget origin control on the inbox door
+193	Threads sign-in card with its own app id and secret
+194	pages and articles as a view inside content navigation
+195	what the customer sees about their site's data and backups
+196	Rivier command line environment variables and exit codes
+197	rules for every slice: own worktree, rebase before merging
+198	library and memory tag manager and ingestion rules
+199	compliance center settings and legal name field
+200	room timeline refresh and calendar currency fixes in the PMS
+201	designing a whole website over multiple conversation turns
+202	partial shipment and return label gaps in commerce build status
+203	database and object storage gaps against Vercel, Neon and Supabase
+204	Cal.com API slots and bookings endpoints
+205	Search Console API enabled with webmasters readonly scope
+206	operator Twilio MCP server setup with credentials file
+207	deleting an account requires a typed phrase and 14-day cooling-off
+208	screens specified but not built, waiting for missing routes
+209	compliance center tabs and notice that it is not legal advice
+210	Signature V4 signing tested against AWS published examples
+211	deploy log of combined messaging and mail integration with backup
+212	product families data model extending products
+213	Rivier is a product of PRAECISE LTD in legal pages
+214	Rivier's own Twilio tools versus the operator's Claude Code MCP tool
+218	retiring a project never cancels the customer's domain
+219	asset jobs refuse unpublished files
+220	what did not move to Praecise Cloud: realtime voice and video generation
+221	orchestrator owns threads, plans and the business goal, not business data
+222	languages screen with default language and switcher
+223	Rivier holds no hosting or domain register after the move
+224	web push subscriptions and multilingual template sets needed
+225	CRM contacts, deals, duplicates and merge capability table
+226	lodging property map with server-drawn static map

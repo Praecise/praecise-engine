@@ -91,6 +91,15 @@ image-gen = ["bundled-llama", "dep:praecise-diffusion"]
 
 [dev-dependencies]
 praecise-host = { path = "../praecise-host" }
+praecise-train = { path = "../praecise-train" }
+
+[[example]]
+name = "decide_train"
+required-features = ["bundled-llama"]
+
+[[example]]
+name = "retrieval_model"
+required-features = ["bundled-llama"]
 
 [[example]]
 name = "ds4_ask"
