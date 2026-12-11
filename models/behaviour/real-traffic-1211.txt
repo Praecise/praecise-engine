@@ -1,0 +1,2 @@
+{"real-person": {"visits": 3, "rulesAnswered": 0, "modelAt0.5percentLine": 0, "modelAtStrongLine": 0, "tripwireFamilies": 3}, "real-program": {"visits": 5, "rulesAnswered": 0, "modelAt0.5percentLine": 0, "modelAtStrongLine": 0, "tripwireFamilies": 2}}
+visits 16 days 2026-12-09 2026-12-10 2026-12-11 
