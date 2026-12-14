@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-14
+
+### Added
+
+- `decide`: `DecideConfig::prefix_in_place` keeps the shared state in the sequence between the
+  questions of a request and drops only each question's own tokens, in place of saving the state
+  once and restoring it per question. `ModelBackend::trim_to` (optional, implemented for
+  llama.cpp) does the dropping; a backend without it falls back to save and restore. Off by
+  default. `Usage::in_place_tokens` counts the tokens read where they lay and is left out of the
+  JSON when 0.
+- `prefix_store`: `save_decision`, `SaveRates`, `PrefixStore::with_save_rates` and
+  `unsaved_by_policy`. A checkpoint is written only when the expected hits repay the write; where a
+  hit is no faster than recomputing, nothing is written. Without save rates every checkpoint is
+  written as before.
+- `quote`: `quote(scheduler, offers, plan, now, ttl)` prices a set of typed questions by path
+  (`separate`, `grouped`, `grouped_in_place`): queue time, runtime, memory, whether the deadline is
+  met, and an expiry. The request carries an identifier and token counts, never text.
+  `displacement_ms` and `worth_displacing` price the work a placement would push out.
+  [docs/quote.md](docs/quote.md).
+- `decide_eval`: an arm with the state kept in place, with its time and the number of decision
+  digests equal to the save-and-restore path.
+
+### Fixed
+
+- `decide_eval`: a rate over an empty slice is `null` and every such rate is reported with its
+  denominator (`..._n`). It used to divide by at least one and report 0% for a slice with no items.
+
 ### Changed
 - The typed-decision family is named Praecise Decision on Praecise's pages (praecise.com/models/decision; the old /models/decide address points there). `decide`, `evals/decide/` and `decide_eval` keep their names.
 

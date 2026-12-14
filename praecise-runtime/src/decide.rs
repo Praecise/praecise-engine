@@ -275,6 +275,16 @@ pub struct Usage {
     /// Prompt tokens served from the prefix store or a saved prefix instead
     /// of being processed.
     pub reused_tokens: u64,
+    /// The part of `reused_tokens` that was read where it lay in the
+    /// sequence, with no copy out and back (see
+    /// [`DecideConfig::prefix_in_place`]). Left out of the JSON when 0.
+    #[serde(skip_serializing_if = "is_zero", default)]
+    pub in_place_tokens: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// A decision response: the System One shape.
@@ -452,6 +462,13 @@ pub struct DecideConfig {
     /// prompt lists a random subset, and an option's log-probability is
     /// averaged over the subsets that held it. Other questions use `order`.
     pub subset_ensemble: Option<SubsetEnsemble>,
+    /// Keep the shared state in the sequence between the questions of a
+    /// request: after each question only that question's own tokens are
+    /// dropped ([`ModelBackend::trim_to`]) and the next question is appended to
+    /// the state where it lies. Without it the state is saved once and
+    /// restored for every question. Off by default; used only without a prefix
+    /// store, and a backend that cannot trim falls back to save and restore.
+    pub prefix_in_place: bool,
 }
 
 impl Default for DecideConfig {
@@ -465,6 +482,7 @@ impl Default for DecideConfig {
             system: None,
             abstain_below: None,
             subset_ensemble: None,
+            prefix_in_place: false,
         }
     }
 }
@@ -734,16 +752,28 @@ pub fn decide<B: ModelBackend>(
     let cancel = AtomicBool::new(false);
     let mut usage = Usage::default();
 
-    // Without the store the shared prefix is prefilled once and kept as a blob.
+    // Without the store the shared prefix is prefilled once. It then stays in
+    // the sequence (in place) or is kept as a blob to restore per question.
     let mut local: Option<Vec<u8>> = None;
+    let mut in_place = false;
     if store.is_none() && shared > 0 {
         let outcome = backend.prefill(SEQ, &prompts[0][..shared], &cancel).map_err(DecideError::Backend)?;
         debug_assert_eq!(outcome, Prefill::Done);
         usage.input_tokens += shared as u64;
-        match backend.save_prefix(SEQ, &prompts[0][..shared]) {
-            Ok(blob) => local = Some(blob),
-            Err(PrefixError::Unsupported) => {}
-            Err(e) => return Err(prefix_err(e)),
+        if config.prefix_in_place {
+            // Keeping all it holds changes nothing; it says whether the backend can trim.
+            match backend.trim_to(SEQ, shared) {
+                Ok(()) => in_place = true,
+                Err(PrefixError::Unsupported) => {}
+                Err(e) => return Err(prefix_err(e)),
+            }
+        }
+        if !in_place {
+            match backend.save_prefix(SEQ, &prompts[0][..shared]) {
+                Ok(blob) => local = Some(blob),
+                Err(PrefixError::Unsupported) => {}
+                Err(e) => return Err(prefix_err(e)),
+            }
         }
     }
 
@@ -757,6 +787,15 @@ pub fn decide<B: ModelBackend>(
             let r = prefill_cached(st, backend, SEQ, ns, tokens, Some(shared), &cancel).map_err(prefix_err)?;
             usage.input_tokens += (tokens.len() - r.restored) as u64;
             usage.reused_tokens += r.restored as u64;
+        } else if in_place {
+            backend.trim_to(SEQ, shared).map_err(prefix_err)?;
+            if backend.position(SEQ) != shared {
+                return Err(DecideError::Store(format!("kept {} tokens, expected {shared}", backend.position(SEQ))));
+            }
+            backend.prefill_suffix(SEQ, &tokens[shared..], &cancel).map_err(prefix_err)?;
+            usage.input_tokens += (tokens.len() - shared) as u64;
+            usage.reused_tokens += shared as u64;
+            usage.in_place_tokens += shared as u64;
         } else if let Some(blob) = &local {
             let held = backend.restore_prefix(SEQ, blob).map_err(prefix_err)?;
             if held.len() != shared {
@@ -845,6 +884,9 @@ mod tests {
         full_prefills: usize,
         suffix_prefills: usize,
         processed: usize,
+        trim_support: bool,
+        trims: usize,
+        restores: usize,
     }
 
     impl Toy {
@@ -858,6 +900,9 @@ mod tests {
                 full_prefills: 0,
                 suffix_prefills: 0,
                 processed: 0,
+                trim_support: true,
+                trims: 0,
+                restores: 0,
             }
         }
         fn biased(mut self, bias_a: f32) -> Self {
@@ -953,8 +998,23 @@ mod tests {
                 return Err(PrefixError::Unsupported);
             }
             let b = KvBlob::decode(blob).map_err(|e| PrefixError::Blob(e.to_string()))?;
+            self.restores += 1;
             self.seqs[seq as usize] = b.tokens.clone();
             Ok(b.tokens)
+        }
+        fn trim_to(&mut self, seq: SeqId, keep: usize) -> Result<(), PrefixError<ToyError>> {
+            if !self.prefix_support || !self.trim_support {
+                return Err(PrefixError::Unsupported);
+            }
+            let held = &mut self.seqs[seq as usize];
+            if keep > held.len() {
+                return Err(PrefixError::Blob(format!("holds {}, asked to keep {keep}", held.len())));
+            }
+            if keep < held.len() {
+                self.trims += 1;
+                held.truncate(keep);
+            }
+            Ok(())
         }
         fn prefill_suffix(&mut self, seq: SeqId, tokens: &[i32], _: &AtomicBool) -> Result<Prefill, PrefixError<ToyError>> {
             if !self.prefix_support {
@@ -1066,6 +1126,51 @@ mod tests {
         assert!(option_orders(3, &OrderPolicy::Explicit(vec![vec![0, 0, 1]]), 0).is_err());
         assert!(option_orders(3, &OrderPolicy::Explicit(vec![vec![2, 1, 0]]), 0).is_ok());
         assert!(option_orders(3, &OrderPolicy::Cyclic(0), 0).is_err());
+    }
+
+    #[test]
+    fn the_shared_state_kept_in_place_answers_the_same_with_no_restore() {
+        let state = "word ".repeat(200);
+        let req = request(
+            &state,
+            vec![
+                ("a", choice(&[("x", "[q=1]"), ("y", "[q=2]")])),
+                ("b", choice(&[("x", "[q=2]"), ("y", "[q=1]"), ("z", "[q=0]")])),
+            ],
+        );
+        let det = DecideConfig::deterministic();
+        let mut copied = Toy::new();
+        let by_restore = run(&mut copied, &req, &det);
+        let variants: usize = by_restore.answers.values().map(|a| a.orders.len()).sum();
+        assert_eq!(copied.restores, variants);
+        assert_eq!(by_restore.usage.in_place_tokens, 0);
+
+        let cfg = DecideConfig { prefix_in_place: true, ..det.clone() };
+        let mut kept = Toy::new();
+        let in_place = run(&mut kept, &req, &cfg);
+        assert_eq!(kept.restores, 0, "nothing is saved or restored");
+        assert_eq!(kept.full_prefills, 1, "the shared state is prefilled once");
+        assert_eq!(kept.suffix_prefills, variants);
+        assert_eq!(kept.trims, variants - 1, "every question but the first drops the one before it");
+        // the same answers, digests included, and the same tokens processed
+        assert_eq!(in_place.answers, by_restore.answers);
+        assert_eq!(in_place.usage.input_tokens, by_restore.usage.input_tokens);
+        assert_eq!(in_place.usage.reused_tokens, by_restore.usage.reused_tokens);
+        assert_eq!(in_place.usage.in_place_tokens, in_place.usage.reused_tokens);
+        assert_eq!(kept.processed, copied.processed);
+
+        // a backend that cannot trim falls back to save and restore
+        let mut cannot = Toy::new();
+        cannot.trim_support = false;
+        let fell_back = run(&mut cannot, &req, &cfg);
+        assert_eq!(cannot.restores, variants);
+        assert_eq!(fell_back.answers, by_restore.answers);
+        assert_eq!(fell_back.usage.in_place_tokens, 0);
+
+        // the JSON is unchanged where nothing was kept in place
+        let plain = serde_json::to_value(by_restore.usage).unwrap();
+        assert!(plain.get("in_place_tokens").is_none());
+        assert_eq!(serde_json::to_value(in_place.usage).unwrap()["in_place_tokens"], in_place.usage.in_place_tokens);
     }
 
     #[test]

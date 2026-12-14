@@ -140,6 +140,61 @@ pub fn restore_decision(state_bytes: u64, prefix_tokens: usize, rates: &RestoreR
     }
 }
 
+/// Whether to write a prefix that was just computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveDecision {
+    /// Export the state and write it.
+    Save,
+    /// Leave it: later hits would not repay the write.
+    Skip,
+}
+
+/// Measured rates and the expectation the save side of the cost model needs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SaveRates {
+    /// Bytes per second a save moves end to end (export from the context and
+    /// write). Measure it with a real save.
+    pub save_bytes_per_s: f64,
+    /// Bytes of saved state one prompt token takes for this model and
+    /// context, measured from a real entry.
+    pub state_bytes_per_token: f64,
+    /// Later requests expected to hit the entry before it is evicted.
+    pub expected_hits: f64,
+}
+
+/// Pure cost model for the write: save only if the time the expected hits
+/// save is more than the time the save takes plus `displaced_s`, the time
+/// later requests lose because entries were evicted to make room.
+///
+/// One hit saves the recompute time times `restore.safety_margin`, less the
+/// load time. Where that is not positive no number of hits repays a save, so
+/// the answer is [`SaveDecision::Skip`] whatever `expected_hits` is. Unusable
+/// rates (zero, negative or not finite) give [`SaveDecision::Save`], the
+/// behaviour without a model.
+#[must_use]
+pub fn save_decision(prefix_tokens: usize, restore: &RestoreRates, save: &SaveRates, displaced_s: f64) -> SaveDecision {
+    let ok = |x: f64| x.is_finite() && x > 0.0;
+    if !ok(restore.restore_bytes_per_s)
+        || !ok(restore.prefill_tokens_per_s)
+        || !ok(restore.safety_margin)
+        || !ok(save.save_bytes_per_s)
+        || !ok(save.state_bytes_per_token)
+        || !(save.expected_hits.is_finite() && save.expected_hits >= 0.0)
+    {
+        return SaveDecision::Save;
+    }
+    let bytes = prefix_tokens as f64 * save.state_bytes_per_token;
+    let load = bytes / restore.restore_bytes_per_s;
+    let recompute = prefix_tokens as f64 / restore.prefill_tokens_per_s;
+    let per_hit = recompute * restore.safety_margin - load;
+    if per_hit <= 0.0 {
+        return SaveDecision::Skip;
+    }
+    let write = bytes / save.save_bytes_per_s;
+    let lost = if displaced_s.is_finite() { displaced_s.max(0.0) } else { 0.0 };
+    if save.expected_hits * per_hit > write + lost { SaveDecision::Save } else { SaveDecision::Skip }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Entry {
     bytes: u64,
@@ -158,6 +213,8 @@ pub struct PrefixStore {
     policy: RestorePolicy,
     rates: Option<RestoreRates>,
     skipped: u64,
+    save: Option<SaveRates>,
+    unsaved: u64,
 }
 
 impl PrefixStore {
@@ -181,7 +238,7 @@ impl PrefixStore {
             found.push((meta.modified().ok(), key, meta.len()));
         }
         found.sort_by_key(|f| f.0);
-        let mut store = Self { dir, budget, block: DEFAULT_BLOCK_TOKENS, index: HashMap::new(), used: 0, clock: 0, policy: RestorePolicy::default(), rates: None, skipped: 0 };
+        let mut store = Self { dir, budget, block: DEFAULT_BLOCK_TOKENS, index: HashMap::new(), used: 0, clock: 0, policy: RestorePolicy::default(), rates: None, skipped: 0, save: None, unsaved: 0 };
         for (_, key, bytes) in found {
             store.clock += 1;
             store.index.insert(key, Entry { bytes, tick: store.clock });
@@ -210,6 +267,37 @@ impl PrefixStore {
     #[must_use]
     pub const fn skipped_by_policy(&self) -> u64 {
         self.skipped
+    }
+
+    /// Set the measured rates the save side of the cost model uses. Without
+    /// them, or without [`with_rates`](Self::with_rates), every checkpoint is
+    /// written, as before.
+    #[must_use]
+    pub const fn with_save_rates(mut self, save: SaveRates) -> Self {
+        self.save = Some(save);
+        self
+    }
+
+    /// Checkpoints [`prefill_cached`] left unwritten because the cost model
+    /// said later hits would not repay the write.
+    #[must_use]
+    pub const fn unsaved_by_policy(&self) -> u64 {
+        self.unsaved
+    }
+
+    /// Whether a prefix of `tokens` tokens is worth writing. Entries the write
+    /// would evict are not priced here: the store does not know what a later
+    /// request would have saved by them.
+    fn wants_save(&mut self, tokens: usize) -> bool {
+        let (Some(restore), Some(save)) = (self.rates, self.save) else { return true };
+        if self.policy == RestorePolicy::Always {
+            return true;
+        }
+        let keep = self.policy != RestorePolicy::Never && save_decision(tokens, &restore, &save, 0.0) == SaveDecision::Save;
+        if !keep {
+            self.unsaved += 1;
+        }
+        keep
     }
 
     fn wants_restore(&self, bytes: u64, tokens: usize) -> bool {
@@ -454,6 +542,7 @@ pub fn prefill_cached<B: ModelBackend>(
     points.sort_unstable();
     points.dedup();
     points.retain(|p| keys.iter().any(|(n, k)| n == p && !store.contains(k)));
+    points.retain(|p| store.wants_save(*p));
     if points.is_empty() {
         return whole(backend);
     }
@@ -775,6 +864,64 @@ mod tests {
         // an assumption, not a measurement): 20000 tokens take 5000 s.
         let ergo = RestoreRates { restore_bytes_per_s: 0.48e9, prefill_tokens_per_s: 4.0, safety_margin: 1.0 };
         assert_eq!(restore_decision(1_000_000_000, 20_000, &ergo), RestoreDecision::Restore);
+    }
+
+    #[test]
+    fn save_model_matches_the_measured_cases_of_5_dec_2026() {
+        // Same run as above, Qwen3 4B on the Spark. 2,000 tokens: cold 0.24 s,
+        // a hit 0.57 s, a miss with its save 0.79 s, a 264 MB state. 20,000
+        // tokens: cold 4.77 s, hit 6.11 s, miss with save 11.86 s, 2.94 GB.
+        // A hit was slower than the cold run at both lengths, so no number of
+        // hits repays the save.
+        let restore = RestoreRates { restore_bytes_per_s: 0.48e9, prefill_tokens_per_s: 4194.0, safety_margin: 1.0 };
+        let save = SaveRates { save_bytes_per_s: 0.41e9, state_bytes_per_token: 147_000.0, expected_hits: 1e6 };
+        assert_eq!(save_decision(2_000, &restore, &save, 0.0), SaveDecision::Skip);
+        assert_eq!(save_decision(20_000, &restore, &save, 0.0), SaveDecision::Skip);
+        // A model that prefills at 4 tokens a second: 20,000 tokens take
+        // 5,000 s to recompute and about 6 s to load, so one hit repays it.
+        let slow = RestoreRates { prefill_tokens_per_s: 4.0, ..restore };
+        assert_eq!(save_decision(20_000, &slow, &SaveRates { expected_hits: 1.0, ..save }, 0.0), SaveDecision::Save);
+        // No hit expected: the write is all cost.
+        assert_eq!(save_decision(20_000, &slow, &SaveRates { expected_hits: 0.0, ..save }, 0.0), SaveDecision::Skip);
+    }
+
+    #[test]
+    fn save_model_edges() {
+        // 1,000 tokens of 1 MB each: 1 GB. Load 1 s, recompute 2 s, so a hit
+        // saves 1 s; the write takes 2 s.
+        let restore = RestoreRates { restore_bytes_per_s: 1e9, prefill_tokens_per_s: 500.0, safety_margin: 1.0 };
+        let save = SaveRates { save_bytes_per_s: 0.5e9, state_bytes_per_token: 1e6, expected_hits: 2.0 };
+        // two hits save 2 s, which is not more than the 2 s write
+        assert_eq!(save_decision(1_000, &restore, &save, 0.0), SaveDecision::Skip);
+        assert_eq!(save_decision(1_000, &restore, &SaveRates { expected_hits: 2.5, ..save }, 0.0), SaveDecision::Save);
+        // what the evicted entries would have saved counts against it
+        assert_eq!(save_decision(1_000, &restore, &SaveRates { expected_hits: 2.5, ..save }, 1.0), SaveDecision::Skip);
+        // unusable rates fall back to saving
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(save_decision(1_000, &restore, &SaveRates { save_bytes_per_s: bad, ..save }, 0.0), SaveDecision::Save);
+        }
+    }
+
+    #[test]
+    fn a_save_that_would_not_repay_is_not_written() {
+        let rates = RestoreRates { restore_bytes_per_s: 0.48e9, prefill_tokens_per_s: 4194.0, safety_margin: 1.0 };
+        let save = SaveRates { save_bytes_per_s: 0.41e9, state_bytes_per_token: 147_000.0, expected_hits: 100.0 };
+        let scope = Namespace::of(Some("tenant-a"));
+        let mut st = store("unsaved").with_rates(rates).with_save_rates(save);
+        let mut be = backend(1);
+        let p = prompt(40, 1);
+        let r = prefill_cached(&mut st, &mut be, 0, &scope, &p, None, &NEVER).unwrap();
+        assert!(r.saved.is_empty());
+        assert!(st.is_empty());
+        assert!(st.unsaved_by_policy() > 0);
+        let _ = std::fs::remove_dir_all(st.dir());
+
+        // without the save rates the same call writes, as before
+        let mut st = store("saved").with_rates(rates);
+        let mut be = backend(1);
+        let r = prefill_cached(&mut st, &mut be, 0, &scope, &p, None, &NEVER).unwrap();
+        assert!(!r.saved.is_empty());
+        let _ = std::fs::remove_dir_all(st.dir());
     }
 
     #[test]

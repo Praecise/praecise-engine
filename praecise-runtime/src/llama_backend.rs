@@ -382,6 +382,24 @@ impl ModelBackend for LlamaCppBackend {
         let i = self.slot(seq).map_err(PrefixError::Backend)?;
         self.prefill_from(i, seq, tokens, cancel).map_err(PrefixError::Backend)
     }
+
+    fn trim_to(&mut self, seq: SeqId, keep: usize) -> std::result::Result<(), PrefixError<Error>> {
+        let i = self.slot(seq).map_err(PrefixError::Backend)?;
+        let held = self.positions[i];
+        if keep > held {
+            return Err(PrefixError::Blob(format!("sequence {seq} holds {held} tokens, fewer than the {keep} to keep")));
+        }
+        if keep == held {
+            return Ok(());
+        }
+        let from = u32::try_from(keep).map_err(|e| PrefixError::Blob(e.to_string()))?;
+        self.ctx
+            .clear_kv_cache_seq(Some(seq), Some(from), None)
+            .map_err(|e| PrefixError::Backend(Error::Inference(format!("trimming sequence {seq} to {keep}: {e}"))))?;
+        self.positions[i] = keep;
+        self.logit_row[i] = None;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

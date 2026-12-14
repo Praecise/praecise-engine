@@ -134,6 +134,9 @@ pub mod decision_types;
 /// Typed decisions from any instruct model: option scores read in one
 /// forward pass, with order rotation, shared-state batching and a digest.
 pub mod decide;
+/// What a set of typed questions would cost on this machine now, by the way
+/// they are run, before any is run: queue delay, runtime, memory and an expiry.
+pub mod quote;
 /// Calibration of the `decide` probabilities: temperature fit, ECE,
 /// abstain and the option-subset ensemble.
 pub mod decide_calibration;

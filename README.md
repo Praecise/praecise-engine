@@ -87,6 +87,13 @@ the other.
   shared-state prefill and a digest for receipts. Measured on Gemma 4
   E2B, E4B and 12B on our own 152 questions (CPU, shared host; not a published
   benchmark). [docs/decide.md](docs/decide.md).
+- **A price before the work.** `praecise_runtime::quote` prices the ways a set
+  of decisions about one state could run (separately, as one request, or as
+  one request with the state kept in place) from the scheduler's own measured
+  rates: queue delay, run time, memory and an expiry, with no prompt text in
+  it. The prefix store weighs the cost of writing a state against the work a
+  later hit would save, and skips the write when it would not pay.
+  [docs/quote.md](docs/quote.md), [docs/prefix-reuse.md](docs/prefix-reuse.md).
 - **Measured placement.** `praecise_hardware::probe` measures usable memory, SSD
   and link speed; `praecise_host::fit` says per quant: fits, streams from SSD,
   or does not fit. [docs/hardware-probe.md](docs/hardware-probe.md).

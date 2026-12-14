@@ -119,6 +119,12 @@ fn reversed_policy(n: usize, m: Method) -> OrderPolicy {
     OrderPolicy::Explicit(base.into_iter().map(|o| o.into_iter().map(|i| n - 1 - i).collect()).collect())
 }
 
+/// `hits` of `n`, or null when the slice is empty: a rate over no items is
+/// not 0%.
+fn rate(hits: usize, n: usize) -> Value {
+    if n == 0 { Value::Null } else { json!(hits as f64 / n as f64) }
+}
+
 fn argmax(p: &[f64]) -> usize {
     let mut b = 0;
     for (i, v) in p.iter().enumerate() {
@@ -349,10 +355,14 @@ fn main() {
                 "accuracy": correct as f64 / n,
                 "accuracy_by_kind": by_kind.iter().map(|(k, v)| (k.clone(), json!({"n": v.0, "accuracy": v.1 as f64 / v.0 as f64}))).collect::<serde_json::Map<_, _>>(),
                 "order_flip_rate": flips as f64 / n,
-                "order_flip_rate_position_sensitive": flips_ps.1 as f64 / flips_ps.0.max(1) as f64,
-                "position_sensitive_accuracy_gold_first": ps_first.1 as f64 / ps_first.0.max(1) as f64,
-                "position_sensitive_accuracy_gold_last": ps_last.1 as f64 / ps_last.0.max(1) as f64,
-                "score_within_one": score_within1 as f64 / score_n.max(1) as f64,
+                "order_flip_rate_position_sensitive": rate(flips_ps.1, flips_ps.0),
+                "order_flip_rate_position_sensitive_n": flips_ps.0,
+                "position_sensitive_accuracy_gold_first": rate(ps_first.1, ps_first.0),
+                "position_sensitive_accuracy_gold_first_n": ps_first.0,
+                "position_sensitive_accuracy_gold_last": rate(ps_last.1, ps_last.0),
+                "position_sensitive_accuracy_gold_last_n": ps_last.0,
+                "score_within_one": rate(score_within1, score_n),
+                "score_within_one_n": score_n,
                 "ece_10_bins": calib.ece(),
                 "calibration_holdout": calibration,
                 "brier": brier / n,
@@ -376,7 +386,11 @@ fn main() {
     let mut shared = serde_json::Map::new();
     for (m, name) in [(Method::Fixed, "fixed_1"), (Method::RotAll, "rot_all")].into_iter().filter(|_| !only_baseline) {
         let (mut t_sep, mut t_one, mut tok_sep, mut tok_one, mut reused, mut nq) = (0.0, 0.0, 0u64, 0u64, 0u64, 0usize);
+        let (mut t_kept, mut tok_kept, mut kept) = (0.0, 0u64, 0u64);
         let mut same = true;
+        // the state kept in the sequence against the state saved and restored:
+        // the same digests means the same probabilities to the rounding of the digest
+        let (mut digests, mut digests_same) = (0usize, 0usize);
         for qs in groups.values() {
             // separate requests, each a cold prefill of the state
             let mut sep = Vec::new();
@@ -393,13 +407,24 @@ fn main() {
                 qj.insert(it.id.clone(), it.question_json());
             }
             let req = DecideRequest::parse(&json!({"model":"eval","state":qs[0].state,"questions":qj}).to_string()).unwrap();
-            let cfg = DecideConfig { order: m.policy(), ..DecideConfig::default() };
+            let cfg = DecideConfig { order: m.policy(), deterministic: true, ..DecideConfig::default() };
             let t = Instant::now();
             let r = decide(&mut be, &req, &cfg, None).expect("decide");
             t_one += t.elapsed().as_secs_f64();
             tok_one += r.usage.input_tokens;
             reused += r.usage.reused_tokens;
             nq += qs.len();
+            // the same request with the shared state kept in place
+            let in_place = DecideConfig { prefix_in_place: true, ..cfg.clone() };
+            let t = Instant::now();
+            let k = decide(&mut be, &req, &in_place, None).expect("decide in place");
+            t_kept += t.elapsed().as_secs_f64();
+            tok_kept += k.usage.input_tokens;
+            kept += k.usage.in_place_tokens;
+            for it in qs {
+                digests += 1;
+                digests_same += usize::from(k.answers[&it.id].decision_digest == r.answers[&it.id].decision_digest);
+            }
             for (it, s) in qs.iter().zip(&sep) {
                 let b = probs_of(it, &r.answers[&it.id]);
                 same &= argmax(&b) == argmax(s);
@@ -411,6 +436,8 @@ fn main() {
                 "questions": nq,
                 "separate_requests": {"seconds": t_sep, "decisions_per_second": nq as f64 / t_sep, "input_tokens": tok_sep},
                 "one_request_per_state": {"seconds": t_one, "decisions_per_second": nq as f64 / t_one, "input_tokens": tok_one, "reused_tokens": reused},
+                "one_request_state_in_place": {"seconds": t_kept, "decisions_per_second": nq as f64 / t_kept, "input_tokens": tok_kept, "in_place_tokens": kept,
+                    "decision_digests_equal_to_restore_path": digests_same, "decision_digests_compared": digests},
                 "same_argmax_everywhere": same,
             }),
         );

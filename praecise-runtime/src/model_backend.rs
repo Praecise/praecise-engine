@@ -322,6 +322,19 @@ pub trait ModelBackend: Send + Sized {
         Err(PrefixError::Unsupported)
     }
 
+    /// Drop what sequence `seq` holds after its first `keep` tokens, where it
+    /// lies: the kept tokens are neither copied nor processed again. The
+    /// sequence then holds exactly `keep` tokens and has no logits; feed the
+    /// next tokens with [`prefill_suffix`](Self::prefill_suffix). Asking to
+    /// keep everything the sequence holds changes nothing.
+    ///
+    /// # Errors
+    /// [`PrefixError::Unsupported`] (the default); [`PrefixError::Blob`] when
+    /// the sequence holds fewer than `keep` tokens; or the runtime's failure.
+    fn trim_to(&mut self, _seq: SeqId, _keep: usize) -> Result<(), PrefixError<Self::Error>> {
+        Err(PrefixError::Unsupported)
+    }
+
     /// The tokens of `text` as plain text, with no chat template and no
     /// start-of-sequence token, or `Ok(None)` (the default) when this backend
     /// cannot tokenize on its own. The decision readout uses it to find the

@@ -91,6 +91,31 @@ and restore prefills each prompt whole: same answers, slower. Questions are not 
 batch of sequences: the backend trait exposes one sequence per prefill, so the passes run one after
 another on a single sequence.
 
+### The state kept in place
+
+Without a store, the shared prefix is saved once after its prefill and restored for every question:
+a copy out of the context and a copy back each time. `DecideConfig::prefix_in_place` (default
+`false`) keeps it in the sequence. After a question, only that question's own tokens are dropped
+(`ModelBackend::trim_to`, which for llama.cpp removes the sequence's cells from the shared length
+on) and the next question is appended to the state where it lies. Nothing is saved or restored, and
+no staging sequence is needed. A backend that cannot trim falls back to save and restore. With a
+`PrefixStore` the setting is not used: the store's own lookup and checkpoints apply.
+
+`usage.reused_tokens` counts the prompt tokens that were not processed again, on either path.
+`usage.in_place_tokens` is the part of them that was read where it lay; it is left out of the JSON
+when 0, so a response without the setting is byte for byte what it was.
+
+The two paths process the same tokens in the same order, so the answers are expected to match. On
+the toy backend the test checks that they are equal, digests included. On a real model the
+evaluation compares the `decision_digest` of every answer between the two paths and reports how
+many are equal (`one_request_state_in_place` in the output of `decide_eval`). No figure from a real
+model is published for this path yet; run the evaluation on the model you deploy before turning it
+on. Equal digests mean equal probabilities to the digest's rounding
+(6 decimals by default), not bit-equal logits.
+
+It is off by default for one reason: a decision that must replay exactly has to run the way it
+first ran. Turn it on for a deployment as a whole, not per request.
+
 ## Determinism and the digest
 
 Given a backend that returns the same logits for the same tokens, the answer is a pure function of

@@ -212,6 +212,34 @@ Time: on this model and GPU the restore did not save time. A hit took 2.4x the c
 
 Caveats: one run, one text; Ergo (ds4 serving) was running on the same GPU, with no established connections on its port and 0 percent GPU utilisation before the run, so timings may be affected by sharing the memory bus. Inkling with a unified KV context is still untested.
 
+## Save or skip: the cost of the write
+
+A checkpoint costs time when it is written: the state is exported from the context and written to
+disk. In the 5 Dec 2026 run a miss with its save took 0.79 s against 0.24 s cold at 2,000 tokens,
+and 11.86 s against 4.77 s at 20,000. The write is repaid only if later hits save more than it
+cost, and on that model a hit was slower than the cold prefill, so no number of hits repays it.
+
+`save_decision(prefix_tokens, restore_rates, save_rates, displaced_s)` is a pure function:
+
+```
+bytes     = prefix_tokens * state_bytes_per_token
+per_hit   = prefix_tokens / prefill_tokens_per_s * safety_margin  -  bytes / restore_bytes_per_s
+write     = bytes / save_bytes_per_s
+save  iff  per_hit > 0  and  expected_hits * per_hit > write + displaced_s
+```
+
+`SaveRates` carries the measured save rate, the bytes of state per token and the number of later
+hits expected before the entry is evicted. `displaced_s` is the time later requests lose because
+entries were evicted to make room; the store passes 0, since it does not know what a later request
+would have saved by an evicted entry. Rates are set with `PrefixStore::with_save_rates`, beside
+`with_rates`. Without both, or with rates that are zero, negative or not finite, every checkpoint
+is written as before. A checkpoint left unwritten is counted by `unsaved_by_policy`. `RestorePolicy::Always`
+writes regardless; `Never` writes nothing once save rates are set.
+
+The unit tests check the measured cases: at 2,000 and at 20,000 tokens the decision is Skip whatever
+the expected hits, and for a model that prefills at 4 tokens a second one expected hit is enough to
+Save. `expected_hits` is the caller's estimate; nothing here measures it.
+
 ## Restore or recompute: the cost model
 
 Restoring a stored prefix is not always faster than prefilling it again. The measurement above shows it: on the 4B model a hit took longer than a cold prefill. `PrefixStore::lookup` therefore asks a policy (`RestorePolicy`: `Always`, `Never`, `CostModel`; default `CostModel`) before it reads a blob.
