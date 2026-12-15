@@ -98,6 +98,15 @@ pub fn component_name(key: &str) -> Option<(Part, String)> {
     None
 }
 
+/// The feed-forward bias and keyframe embedding flags of a single-file
+/// transformer config: LTX-2.5 writes `ff_bias: false` (video feed-forward
+/// without biases) and `use_keyframes_abs_pos_embedding: true`; LTX-2.3
+/// writes neither, which means biases everywhere and no keyframe embedding.
+fn layer_flags(t: &serde_json::Value) -> (bool, bool, bool) {
+    let flag = |k: &str, absent: bool| t[k].as_bool().unwrap_or(absent);
+    (flag("ff_bias", true), flag("audio_ff_bias", true), flag("use_keyframes_abs_pos_embedding", false))
+}
+
 /// Leading names of the single checkpoint file's sections.
 const SECTIONS: [&str; 5] = ["model.diffusion_model.", "vae.", "audio_vae.", "vocoder.", "text_embedding_projection."];
 
@@ -273,6 +282,7 @@ impl Ltx2Config {
         let gated = b("apply_gated_attention")?;
         let prompt_mod = b("cross_attention_adaln")?;
         let bias = b("attention_bias")?;
+        let (ff_bias, audio_ff_bias, use_keyframes_abs_pos_embedding) = layer_flags(t);
         let cfg = Self {
             in_channels: u("in_channels")?,
             out_channels: u("out_channels")?,
@@ -314,9 +324,9 @@ impl Ltx2Config {
             use_prompt_adaln_single: prompt_mod,
             attention_bias: bias,
             attention_out_bias: bias,
-            ff_bias: true,
-            audio_ff_bias: true,
-            use_keyframes_abs_pos_embedding: false,
+            ff_bias,
+            audio_ff_bias,
+            use_keyframes_abs_pos_embedding,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -395,6 +405,27 @@ mod tests {
         assert_eq!(name("vae.per_channel_statistics.mean-of-means"), (Part::VideoVae, "latents_mean".into()));
         assert_eq!(name("vocoder.vocoder.ups.0.weight"), (Part::Vocoder, "vocoder.ups.0.weight".into()));
         assert_eq!(component_name("unknown.tensor"), None);
+    }
+
+    #[test]
+    fn layer_flags_follow_the_header() {
+        // LTX-2.3: none written.
+        assert_eq!(layer_flags(&serde_json::json!({})), (true, true, false));
+        // LTX-2.5 as released: video feed-forward without biases, audio with.
+        assert_eq!(layer_flags(&serde_json::json!({"ff_bias": false, "use_keyframes_abs_pos_embedding": true})), (false, true, true));
+    }
+
+    #[test]
+    fn released_connector_config_accepts_the_upper_case_norm_type() {
+        let t = serde_json::json!({
+            "caption_channels": 3840, "connector_num_attention_heads": 32, "connector_attention_head_dim": 128,
+            "audio_connector_num_attention_heads": 32, "audio_connector_attention_head_dim": 64,
+            "connector_num_layers": 8, "connector_num_learnable_registers": 128,
+            "connector_positional_embedding_max_pos": [4096], "connector_apply_gated_attention": true,
+            "positional_embedding_theta": 10000.0, "rope_type": "split",
+            "text_encoder_norm_type": "PER_TOKEN_RMS", "caption_proj_before_connector": true
+        });
+        assert!(ConnectorsConfig::from_single_file(&t, 188_160).is_ok());
     }
 
     #[test]

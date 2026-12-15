@@ -727,6 +727,37 @@ mod tests {
         std::fs::write(path, b).unwrap();
     }
 
+    /// Loads a downloaded LTX-2.5 checkpoint on the CPU (every component, so
+    /// a missing tensor or a shape the code does not expect fails here) and
+    /// runs the prompt encoder and connectors on a short prompt. Needs about
+    /// 50 GB of memory.
+    ///
+    /// Run with `PRAECISE_LTX25_SOURCES=<dir> cargo test -p praecise-diffusion
+    /// --release -- --ignored ltx25_checkpoint`.
+    #[test]
+    #[ignore = "needs a downloaded LTX-2.5 checkpoint"]
+    fn ltx25_checkpoint_loads_and_encodes_a_prompt() {
+        let dir = std::path::PathBuf::from(std::env::var("PRAECISE_LTX25_SOURCES").expect("PRAECISE_LTX25_SOURCES names the checkpoint dir"));
+        let opts = LoadOptions { precision: Precision::Bf16, cpu_threads: std::thread::available_parallelism().map_or(8, usize::from), device: Some(Device::Cpu) };
+        let host = super::Ltx2Pipeline::host_bytes_of_sources(std::slice::from_ref(&dir)).unwrap();
+        assert!(host > 20_000_000_000, "the Gemma 4 encoder file is counted: {host}");
+        let p = super::Ltx2Pipeline::load_sources(std::slice::from_ref(&dir), opts).unwrap();
+        assert!(matches!(p.text, TextEncoder::Gemma4(_)));
+        assert!(p.upsampler.is_some(), "the latent upsampler is found");
+        let tokens = p.tokens("A red fox trots across a snowy meadow at dawn.", 64).unwrap();
+        assert_eq!(tokens.first().copied(), p.text.leading_token(), "the begin token leads");
+        let t0 = std::time::Instant::now();
+        let prompt = p.encode(&tokens, 64).unwrap();
+        eprintln!("{} tokens encoded in {:.1} s", tokens.len(), t0.elapsed().as_secs_f64());
+        for (name, v) in [("video", &prompt.video), ("audio", &prompt.audio)] {
+            let n = v.len() as f64;
+            let mean = v.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+            let sd = (v.iter().map(|&x| (f64::from(x) - mean).powi(2)).sum::<f64>() / n).sqrt();
+            eprintln!("{name}: {} values, mean {mean:.4}, sd {sd:.4}", v.len());
+            assert!(v.iter().all(|x| x.is_finite()) && sd > 1e-3, "{name} features are finite and vary");
+        }
+    }
+
     #[test]
     fn host_bytes_count_only_the_gemma4_encoder_file() {
         let dir = std::env::temp_dir().join(format!("praecise-ltx2-host-{}", std::process::id()));
