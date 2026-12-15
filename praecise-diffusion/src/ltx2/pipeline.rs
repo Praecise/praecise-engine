@@ -448,6 +448,25 @@ impl Ltx2Pipeline {
         Self::load_with(&Self::checkpoint_files(&roots)?, text.as_ref(), opts)
     }
 
+    /// Bytes of the files under `dirs` that [`Self::load_sources`] places in
+    /// host memory rather than on the compute device: the Gemma 4 prompt
+    /// encoder file, when the sources carry one. Lets a caller size its
+    /// device memory reservation before loading.
+    ///
+    /// # Errors
+    /// When a directory or file cannot be read.
+    pub fn host_bytes_of_sources(dirs: &[PathBuf]) -> Result<u64> {
+        let roots: Vec<PathBuf> = dirs.iter().filter(|d| !d.join("text_encoder").is_dir()).cloned().collect();
+        let mut host = 0u64;
+        for f in Self::checkpoint_files(&roots)? {
+            let st = crate::safetensors::SafeTensors::open(std::slice::from_ref(&f))?;
+            if super::single_file::is_prompt_encoder_file(&st) {
+                host += std::fs::metadata(&f).map_err(|e| Error::Weights(format!("{}: {e}", f.display())))?.len();
+            }
+        }
+        Ok(host)
+    }
+
     /// Every checkpoint file under `roots`, in name order, skipping prompt
     /// encoder directories.
     fn checkpoint_files(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
@@ -699,6 +718,29 @@ impl Ltx2Pipeline {
 
 #[cfg(test)]
 mod tests {
+    /// A safetensors file of one float32 tensor `name`, with `metadata`.
+    fn tiny_safetensors(path: &std::path::Path, name: &str, metadata: &str) {
+        let header = format!(r#"{{"__metadata__":{metadata},"{name}":{{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}}}"#);
+        let mut b = (header.len() as u64).to_le_bytes().to_vec();
+        b.extend_from_slice(header.as_bytes());
+        b.extend_from_slice(&[0u8; 4]);
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn host_bytes_count_only_the_gemma4_encoder_file() {
+        let dir = std::env::temp_dir().join(format!("praecise-ltx2-host-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("text_encoders")).unwrap();
+        let enc = dir.join("text_encoders/encoder.safetensors");
+        tiny_safetensors(&enc, "model.embed_tokens.weight", r#"{"gemma_config":"{}"}"#);
+        tiny_safetensors(&dir.join("vae.safetensors"), "decoder.conv.weight", r#"{"config":"{}"}"#);
+        let host = super::Ltx2Pipeline::host_bytes_of_sources(std::slice::from_ref(&dir)).unwrap();
+        assert_eq!(host, std::fs::metadata(&enc).unwrap().len());
+        // A Gemma 3 source (text_encoder/) keeps its encoder on the device.
+        std::fs::remove_file(&enc).unwrap();
+        assert_eq!(super::Ltx2Pipeline::host_bytes_of_sources(std::slice::from_ref(&dir)).unwrap(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     use super::*;
 
     #[test]
