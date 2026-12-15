@@ -744,10 +744,10 @@ mod tests {
         let p = super::Ltx2Pipeline::load_sources(std::slice::from_ref(&dir), opts).unwrap();
         assert!(matches!(p.text, TextEncoder::Gemma4(_)));
         assert!(p.upsampler.is_some(), "the latent upsampler is found");
-        let tokens = p.tokens("A red fox trots across a snowy meadow at dawn.", 64).unwrap();
+        let tokens = p.tokens("A red fox trots across a snowy meadow at dawn.", 1024).unwrap();
         assert_eq!(tokens.first().copied(), p.text.leading_token(), "the begin token leads");
         let t0 = std::time::Instant::now();
-        let prompt = p.encode(&tokens, 64).unwrap();
+        let prompt = p.encode(&tokens, 1024).unwrap();
         eprintln!("{} tokens encoded in {:.1} s", tokens.len(), t0.elapsed().as_secs_f64());
         for (name, v) in [("video", &prompt.video), ("audio", &prompt.audio)] {
             let n = v.len() as f64;
