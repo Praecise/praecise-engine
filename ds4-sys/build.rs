@@ -30,6 +30,16 @@ const CUDA_SOURCES: &[&str] = &[
     "cuda/mmq/mmvq.cu",
     "cuda/mmq/ds4_repack.cu",
 ];
+/// Functions and types that ds4's CUDA sources define and llama.cpp's CUDA backend
+/// defines as well.
+const GGML_CUDA_NAMES: &[&str] = &[
+    "ggml_cuda_info",
+    "ggml_cuda_get_device",
+    "ggml_cuda_set_device",
+    "ggml_cuda_error",
+    "ggml_backend_cuda_context",
+    "get_mmvq_mmid_max_batch",
+];
 
 fn main() {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
@@ -137,6 +147,12 @@ fn main() {
             .flag("-pthread")
             .pic(true)
             .warnings(false);
+        // ds4 carries its own copy of part of ggml's CUDA backend (cuda/mmq). A binary that
+        // also links llama.cpp's CUDA backend would hold two definitions of these functions
+        // and fail to link, so ds4's copies are compiled under ds4-prefixed names.
+        for name in GGML_CUDA_NAMES {
+            nv.define(name, Some(format!("ds4_{name}").as_str()));
+        }
         match arch.as_str() {
             "sm_120" | "sm_120a" => {
                 nv.flag("-gencode")
