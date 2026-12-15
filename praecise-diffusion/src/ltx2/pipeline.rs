@@ -24,6 +24,8 @@ use super::vocoder::Ltx2Vocoder;
 use super::{AvShape, Ltx2Transformer, Pass};
 use crate::error::{Error, Result};
 use crate::gemma3::Gemma3Encoder;
+use crate::gemma4::{embedded_tokenizer, Gemma4Encoder};
+use crate::ggml::Device;
 use crate::music::Audio;
 use crate::pipeline::{CheckpointFiles, LoadOptions, Precision, Timings};
 use crate::schedule::gaussian;
@@ -282,10 +284,51 @@ pub(crate) fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     out
 }
 
-/// A resident LTX-2.3 pipeline.
+/// The prompt encoder: Gemma 3 (LTX-2.3) or Gemma 4 (LTX-2.5).
+#[derive(Debug)]
+enum TextEncoder {
+    Gemma3(Gemma3Encoder),
+    Gemma4(Gemma4Encoder),
+}
+
+impl TextEncoder {
+    fn forward(&self, tokens: &[u32], start: usize) -> Result<Vec<f32>> {
+        match self {
+            Self::Gemma3(e) => e.forward(tokens, start),
+            Self::Gemma4(e) => e.forward(tokens, start),
+        }
+    }
+
+    /// Bytes it holds on the compute device (none when it runs on the host).
+    fn device_bytes(&self) -> usize {
+        match self {
+            Self::Gemma3(e) => e.bytes(),
+            Self::Gemma4(e) if e.on_host() => 0,
+            Self::Gemma4(e) => e.bytes(),
+        }
+    }
+
+    /// Bytes it holds in host memory.
+    fn host_bytes(&self) -> usize {
+        match self {
+            Self::Gemma4(e) if e.on_host() => e.bytes(),
+            _ => 0,
+        }
+    }
+
+    /// A token every prompt must begin with, when the encoder asks for one.
+    fn leading_token(&self) -> Option<u32> {
+        match self {
+            Self::Gemma3(_) => None,
+            Self::Gemma4(e) => e.config().bos_token_id,
+        }
+    }
+}
+
+/// A resident LTX-2.3 or LTX-2.5 pipeline.
 pub struct Ltx2Pipeline {
     tokenizer: Option<tokenizers::Tokenizer>,
-    text: Gemma3Encoder,
+    text: TextEncoder,
     connectors: Ltx2Connectors,
     transformer: Ltx2Transformer,
     video_vae: Ltx2VideoDecoder,
@@ -301,27 +344,42 @@ impl std::fmt::Debug for Ltx2Pipeline {
 }
 
 impl Ltx2Pipeline {
-    /// Load the checkpoint `files` and the text encoder (`text_encoder/`,
-    /// and `tokenizer/tokenizer.json` when present) under `text`. The
-    /// checkpoint is the single file or its sections split over several
-    /// files (see [`open_checkpoint`](super::single_file::open_checkpoint)); a latent upsampler file among them is
-    /// loaded as the upsampler.
+    /// Load the checkpoint `files` and the prompt encoder. The checkpoint is
+    /// the single file or its sections split over several files (see
+    /// [`open_checkpoint`](super::single_file::open_checkpoint)); a latent
+    /// upsampler file among them is loaded as the upsampler. A Gemma 4 prompt
+    /// encoder file among them (LTX-2.5) is the prompt encoder, with the
+    /// tokenizer it carries; otherwise the encoder is Gemma 3 from
+    /// `text_encoder/` (and `tokenizer/tokenizer.json` when present) under
+    /// `text`.
+    ///
+    /// The Gemma 4 encoder runs on the host processor: it runs once per
+    /// request, and its 12B weights would otherwise take the device memory
+    /// the transformer renders in.
     ///
     /// # Errors
     /// On an unsupported configuration, missing weights, an unreadable
     /// tokenizer or no usable backend.
     pub fn load(files: &[PathBuf], text: &CheckpointFiles, opts: LoadOptions) -> Result<Self> {
-        let tok_path = text.root.join("tokenizer/tokenizer.json");
-        let tokenizer = if tok_path.exists() {
-            Some(tokenizers::Tokenizer::from_file(&tok_path).map_err(|e| Error::Tokenizer(format!("{}: {e}", tok_path.display())))?)
-        } else {
-            None
-        };
+        Self::load_with(files, Some(text), opts)
+    }
+
+    fn load_with(files: &[PathBuf], text: Option<&CheckpointFiles>, opts: LoadOptions) -> Result<Self> {
         let mut checkpoint = Vec::new();
         let mut upsampler = None;
+        let mut gemma4 = None;
         for f in files {
             let st = crate::safetensors::SafeTensors::open(std::slice::from_ref(f))?;
-            if Ltx2LatentUpsampler::recognises(&st) {
+            if super::single_file::is_prompt_encoder_file(&st) {
+                if gemma4.is_some() {
+                    return Err(Error::Weights("more than one prompt encoder file".into()));
+                }
+                let tok = embedded_tokenizer(&st)?;
+                let host = LoadOptions { device: Some(Device::Cpu), ..opts };
+                gemma4 = Some((tok, Gemma4Encoder::load(&st, host)?));
+                // Its text projection belongs to the connectors.
+                checkpoint.push(f.clone());
+            } else if Ltx2LatentUpsampler::recognises(&st) {
                 if upsampler.is_some() {
                     return Err(Error::Weights("more than one latent upsampler file".into()));
                 }
@@ -335,9 +393,21 @@ impl Ltx2Pipeline {
         // amplifies reduced-precision mel error into the waveform.
         let audio_opts = LoadOptions { precision: Precision::F32, ..opts };
         let c = &checkpoint;
+        let (tokenizer, text) = if let Some((tok, e)) = gemma4 {
+            (Some(tok), TextEncoder::Gemma4(e))
+        } else {
+            let text = text.ok_or_else(|| Error::Weights("no prompt encoder: neither a Gemma 4 encoder file nor a text_encoder/ directory".into()))?;
+            let tok_path = text.root.join("tokenizer/tokenizer.json");
+            let tokenizer = if tok_path.exists() {
+                Some(tokenizers::Tokenizer::from_file(&tok_path).map_err(|e| Error::Tokenizer(format!("{}: {e}", tok_path.display())))?)
+            } else {
+                None
+            };
+            (tokenizer, TextEncoder::Gemma3(Gemma3Encoder::load(text, "text_encoder", opts)?))
+        };
         Ok(Self {
             tokenizer,
-            text: Gemma3Encoder::load(text, "text_encoder", opts)?,
+            text,
             connectors: Ltx2Connectors::load_single_file(c, opts)?,
             transformer: Ltx2Transformer::load_single_file(c, opts)?,
             video_vae: Ltx2VideoDecoder::load_single_file(c, opts)?,
@@ -356,6 +426,31 @@ impl Ltx2Pipeline {
     /// # Errors
     /// As [`Self::load`], or when no checkpoint file is found.
     pub fn load_dir(checkpoint_roots: &[PathBuf], text_root: &Path, opts: LoadOptions) -> Result<Self> {
+        Self::load(&Self::checkpoint_files(checkpoint_roots)?, &CheckpointFiles::new(text_root), opts)
+    }
+
+    /// Load from source directories as they are downloaded: a directory
+    /// holding `text_encoder/` is the Gemma 3 prompt encoder (LTX-2.3) and
+    /// every other one holds checkpoint files; with none, the checkpoint
+    /// files must include the Gemma 4 prompt encoder file (LTX-2.5).
+    ///
+    /// # Errors
+    /// As [`Self::load`]; also when more than one directory holds
+    /// `text_encoder/`.
+    pub fn load_sources(dirs: &[PathBuf], opts: LoadOptions) -> Result<Self> {
+        let mut text = dirs.iter().filter(|d| d.join("text_encoder").is_dir());
+        let first = text.next();
+        if text.next().is_some() {
+            return Err(Error::Weights("more than one source holds text_encoder/".into()));
+        }
+        let roots: Vec<PathBuf> = dirs.iter().filter(|d| Some(*d) != first).cloned().collect();
+        let text = first.map(CheckpointFiles::new);
+        Self::load_with(&Self::checkpoint_files(&roots)?, text.as_ref(), opts)
+    }
+
+    /// Every checkpoint file under `roots`, in name order, skipping prompt
+    /// encoder directories.
+    fn checkpoint_files(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             for e in std::fs::read_dir(dir).map_err(|e| Error::Weights(format!("{}: {e}", dir.display())))? {
                 let p = e?.path();
@@ -370,20 +465,27 @@ impl Ltx2Pipeline {
             Ok(())
         }
         let mut found = Vec::new();
-        for r in checkpoint_roots {
+        for r in roots {
             walk(r, &mut found)?;
         }
         found.sort();
         if found.is_empty() {
             return Err(Error::Weights("no checkpoint file under the checkpoint directories".into()));
         }
-        Self::load(&found, &CheckpointFiles::new(text_root), opts)
+        Ok(found)
     }
 
-    /// Device bytes held by every component.
+    /// Device bytes held by every component (a prompt encoder on the host
+    /// holds none; see [`Self::host_bytes`]).
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
-        self.text.bytes() + self.connectors.bytes() + self.transformer.bytes() + self.video_vae.bytes() + self.audio_vae.bytes() + self.vocoder.bytes() + self.upsampler.as_ref().map_or(0, Ltx2LatentUpsampler::bytes)
+        self.text.device_bytes() + self.connectors.bytes() + self.transformer.bytes() + self.video_vae.bytes() + self.audio_vae.bytes() + self.vocoder.bytes() + self.upsampler.as_ref().map_or(0, Ltx2LatentUpsampler::bytes)
+    }
+
+    /// Host memory bytes held (the Gemma 4 prompt encoder).
+    #[must_use]
+    pub fn host_bytes(&self) -> usize {
+        self.text.host_bytes()
     }
 
     /// Name of the compute device.
@@ -398,6 +500,12 @@ impl Ltx2Pipeline {
         let tok = self.tokenizer.as_ref().ok_or_else(|| Error::Tokenizer("no tokenizer/tokenizer.json beside the text encoder".into()))?;
         let enc = tok.encode(text.trim(), true).map_err(|e| Error::Tokenizer(e.to_string()))?;
         let mut ids = enc.get_ids().to_vec();
+        // The Gemma 4 reference puts its begin token first when the tokenizer did not.
+        if let Some(bos) = self.text.leading_token()
+            && ids.first() != Some(&bos)
+        {
+            ids.insert(0, bos);
+        }
         ids.truncate(max_len);
         Ok(ids)
     }

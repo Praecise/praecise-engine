@@ -101,16 +101,26 @@ pub fn component_name(key: &str) -> Option<(Part, String)> {
 /// Leading names of the single checkpoint file's sections.
 const SECTIONS: [&str; 5] = ["model.diffusion_model.", "vae.", "audio_vae.", "vocoder.", "text_embedding_projection."];
 
+/// Whether `st` is a prompt encoder file that carries the text projection
+/// beside the encoder (LTX-2.5's Gemma 4 file, marked by its `gemma_config`).
+pub(crate) fn is_prompt_encoder_file(st: &SafeTensors) -> bool {
+    st.metadata("gemma_config").is_some() && st.get("model.embed_tokens.weight").is_some()
+}
+
 /// Open a checkpoint as the single file's namespace: either the single file
 /// itself or the same sections split over several files. A GGUF file holds
 /// the diffusion model without its leading `model.diffusion_model.`; a
 /// safetensors file whose names carry no section prefix is the video
-/// autoencoder. Header metadata (the `config` entry) is taken from the first
-/// file that has it, GGUF files first.
+/// autoencoder; a prompt encoder file (LTX-2.5) contributes only its text
+/// projection. Header metadata is taken from the first file that has it, GGUF
+/// files first, except the `config` entry: LTX-2.5 gives each section's file
+/// its own, so every file's sections are gathered, the first file's winning
+/// a section two of them name.
 ///
 /// # Errors
 /// When a file cannot be opened, a split file mixes sections it cannot be
-/// placed by, or two files hold the same tensor.
+/// placed by, a `config` entry is not a JSON object, or two files hold the
+/// same tensor.
 pub fn open_checkpoint(paths: &[std::path::PathBuf]) -> Result<SafeTensors> {
     let mut parts = Vec::with_capacity(paths.len());
     for path in paths {
@@ -123,6 +133,8 @@ pub fn open_checkpoint(paths: &[std::path::PathBuf]) -> Result<SafeTensors> {
         let total = st.names().count();
         let st = if gguf {
             st.renamed(|n| Some(format!("model.diffusion_model.{n}")))?
+        } else if is_prompt_encoder_file(&st) {
+            st.renamed(|n| n.starts_with("text_embedding_projection.").then(|| n.to_owned()))?
         } else if prefixed == total {
             st
         } else if prefixed == 0 {
@@ -133,7 +145,23 @@ pub fn open_checkpoint(paths: &[std::path::PathBuf]) -> Result<SafeTensors> {
         parts.push((!gguf, st));
     }
     parts.sort_by_key(|p| p.0);
-    SafeTensors::merge(parts.into_iter().map(|p| p.1).collect())
+    let mut config = serde_json::Map::new();
+    for (_, st) in &parts {
+        if let Some(raw) = st.metadata("config") {
+            let v: serde_json::Value = serde_json::from_str(raw).map_err(|e| Error::Config(format!("checkpoint config: {e}")))?;
+            let serde_json::Value::Object(sections) = v else {
+                return Err(Error::Config("checkpoint config is not a JSON object".into()));
+            };
+            for (k, v) in sections {
+                config.entry(k).or_insert(v);
+            }
+        }
+    }
+    let mut merged = SafeTensors::merge(parts.into_iter().map(|p| p.1).collect())?;
+    if !config.is_empty() {
+        merged.set_metadata("config", serde_json::Value::Object(config).to_string());
+    }
+    Ok(merged)
 }
 
 /// Open the single file as one component's tensor namespace.
@@ -167,7 +195,7 @@ impl ConnectorsConfig {
         let (heads, hd, aheads, ahd) = (u("connector_num_attention_heads")?, u("connector_attention_head_dim")?, u("audio_connector_num_attention_heads")?, u("audio_connector_attention_head_dim")?);
         let (layers, registers) = (u("connector_num_layers")?, u("connector_num_learnable_registers")?);
         let base = transformer["connector_positional_embedding_max_pos"][0].as_u64().ok_or_else(|| Error::Config("single-file transformer config lacks connector_positional_embedding_max_pos".into()))?;
-        if !feature_width.is_multiple_of(caption) || transformer["text_encoder_norm_type"] != "per_token_rms" || !b("caption_proj_before_connector") {
+        if !feature_width.is_multiple_of(caption) || !transformer["text_encoder_norm_type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("per_token_rms")) || !b("caption_proj_before_connector") {
             return Err(Error::Config("single-file prompt projection: layout not implemented".into()));
         }
         let cfg = Self {

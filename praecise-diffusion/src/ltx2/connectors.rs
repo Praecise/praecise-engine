@@ -190,7 +190,7 @@ fn stream(g: &mut Graph, w: &Weights, p: &str, cfg: &ConnectorsConfig, s: Stream
         let h = attention(g, w, &format!("{b}.attn1"), c, (hd, heads), h, h, Some((rope, rope)));
         x = g.add(x, h);
         let h = g.rms_norm(x, c.eps);
-        let h = feed_forward(g, w, &format!("{b}.ff"), h, exact);
+        let h = feed_forward(g, w, &format!("{b}.ff"), h, exact, true);
         x = g.add(x, h);
     }
     g.rms_norm(x, c.eps)

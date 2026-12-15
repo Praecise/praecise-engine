@@ -151,14 +151,17 @@ pub struct Ltx2Config {
     /// Audio feed-forward biases.
     #[serde(default = "yes")]
     pub audio_ff_bias: bool,
-    /// Keyframe position embedding (unsupported).
+    /// A learned embedding added to keyframe tokens. Only tokens a
+    /// conditioning item marks as keyframes receive it; text-to-video marks
+    /// none, so the embedding is accepted and left out of every pass here.
     #[serde(default)]
     pub use_keyframes_abs_pos_embedding: bool,
 }
 
 impl Ltx2Config {
     /// Refuse variants this implementation has not been checked against: the
-    /// LTX-2.3 layout only.
+    /// LTX-2.3 layout, and LTX-2.5's (video feed-forward without biases, a
+    /// keyframe embedding text-to-video never applies).
     ///
     /// # Errors
     /// When the configuration names a different layout.
@@ -172,8 +175,7 @@ impl Ltx2Config {
             (self.cross_attn_mod && self.audio_cross_attn_mod && self.use_prompt_adaln_single, "unmodulated prompt cross-attention"),
             (!self.use_prompt_embeddings, "a caption projection inside the transformer"),
             (!self.norm_elementwise_affine, "learned block norm weights"),
-            (self.attention_bias && self.attention_out_bias && self.ff_bias && self.audio_ff_bias, "bias-free projections"),
-            (!self.use_keyframes_abs_pos_embedding, "keyframe position embeddings"),
+            (self.attention_bias && self.attention_out_bias && self.audio_ff_bias, "bias-free attention or audio feed-forward projections"),
             (self.vae_scale_factors.len() == 3, "autoencoder scale factors other than three"),
             (self.inner() == self.cross_attention_dim, "a video prompt width other than the video width"),
             (
@@ -262,11 +264,13 @@ impl Ltx2Config {
             Self::attn_specs(&mut v, &format!("{b}.audio_attn2"), (ad, ad, ad, ah), linear);
             Self::attn_specs(&mut v, &format!("{b}.audio_to_video_attn"), (d, ad, ad, ah), linear);
             Self::attn_specs(&mut v, &format!("{b}.video_to_audio_attn"), (ad, d, ad, ah), linear);
-            for (f, w) in [("ff", d), ("audio_ff", ad)] {
+            for (f, w, bias) in [("ff", d, self.ff_bias), ("audio_ff", ad, self.audio_ff_bias)] {
                 v.push(WeightSpec::new(format!("{b}.{f}.net.0.proj.weight"), &[4 * w, w], linear));
-                v.push(WeightSpec::new(format!("{b}.{f}.net.0.proj.bias"), &[4 * w], WType::F32));
                 v.push(WeightSpec::new(format!("{b}.{f}.net.2.weight"), &[w, 4 * w], linear));
-                v.push(WeightSpec::new(format!("{b}.{f}.net.2.bias"), &[w], WType::F32));
+                if bias {
+                    v.push(WeightSpec::new(format!("{b}.{f}.net.0.proj.bias"), &[4 * w], WType::F32));
+                    v.push(WeightSpec::new(format!("{b}.{f}.net.2.bias"), &[w], WType::F32));
+                }
             }
             for (t, rows, w) in [
                 ("scale_shift_table", 9, d),
@@ -523,10 +527,12 @@ fn mix(g: &mut Graph, w: &Weights, a: &str, c: Ctx, hd: i64, heads: i64, xq: Tn,
     g.reshape(o, &[hd, heads, n])
 }
 
-fn feed_forward(g: &mut Graph, w: &Weights, p: &str, x: Tn, exact: bool) -> Tn {
-    let h = g.linear_b(w.get(&format!("{p}.net.0.proj.weight")), w.get(&format!("{p}.net.0.proj.bias")), x);
+fn feed_forward(g: &mut Graph, w: &Weights, p: &str, x: Tn, exact: bool, bias: bool) -> Tn {
+    let up = w.get(&format!("{p}.net.0.proj.weight"));
+    let down = w.get(&format!("{p}.net.2.weight"));
+    let h = if bias { g.linear_b(up, w.get(&format!("{p}.net.0.proj.bias")), x) } else { g.linear(up, x) };
     let h = gelu(g, h, exact);
-    g.linear_b(w.get(&format!("{p}.net.2.weight")), w.get(&format!("{p}.net.2.bias")), h)
+    if bias { g.linear_b(down, w.get(&format!("{p}.net.2.bias")), h) } else { g.linear(down, h) }
 }
 
 /// Per-evaluation modulation inputs shared by every block.
@@ -600,13 +606,13 @@ fn block(g: &mut Graph, w: &Weights, b: &str, cfg: &Ltx2Config, c: Ctx, (x, a): 
     let (sh, sc, gt) = (vp(g, 3), vp(g, 4), vp(g, 5));
     let h = g.rms_norm(x, c.eps);
     let h = modulate(g, h, sh, sc);
-    let o = feed_forward(g, w, &format!("{b}.ff"), h, c.exact);
+    let o = feed_forward(g, w, &format!("{b}.ff"), h, c.exact, cfg.ff_bias);
     let o = g.mul(o, gt);
     let x = g.add(x, o);
     let (sh, sc, gt) = (ap(g, 3), ap(g, 4), ap(g, 5));
     let h = g.rms_norm(a, c.eps);
     let h = modulate(g, h, sh, sc);
-    let o = feed_forward(g, w, &format!("{b}.audio_ff"), h, c.exact);
+    let o = feed_forward(g, w, &format!("{b}.audio_ff"), h, c.exact, cfg.audio_ff_bias);
     let o = g.mul(o, gt);
     let a = g.add(a, o);
     (x, a)

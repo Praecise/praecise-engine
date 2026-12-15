@@ -240,6 +240,11 @@ impl SafeTensors {
         self.metadata.get(key).map(String::as_str)
     }
 
+    /// Set header metadata `key`, replacing any value it had.
+    pub(crate) fn set_metadata(&mut self, key: &str, value: String) {
+        self.metadata.insert(key.to_owned(), value);
+    }
+
     /// The same tensors under new names: `rename` gives each tensor's new
     /// name, or `None` to leave it out.
     ///
