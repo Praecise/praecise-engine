@@ -413,13 +413,7 @@ impl LlamaModel {
             ),
             x => x,
         }?;
-        // here the assumption is that each byte from the output may map to at most one output charakter
-        let mut output_piece = String::with_capacity(bytes.len());
-        // _result only tells if there is nothing more in the input, or if the output was full
-        // but further decoding will happen on the next interation anyway
-        let (_result, _somesize, _truthy) =
-            decoder.decode_to_string(&bytes, &mut output_piece, false);
-        Ok(output_piece)
+        Ok(decode_piece(decoder, &bytes))
     }
 
     /// Raw token decoding to bytes, use if you want to handle the decoding model output yourself
@@ -1598,5 +1592,45 @@ impl TryFrom<llama_cpp_sys_2::llama_vocab_type> for VocabType {
             llama_cpp_sys_2::LLAMA_VOCAB_TYPE_SPM => Ok(VocabType::SPM),
             unknown => Err(LlamaTokenTypeFromIntError::UnknownValue(unknown)),
         }
+    }
+}
+
+/// Decode one token's bytes with a decoder that carries partial characters between tokens.
+///
+/// A character can arrive split across tokens, so the token that completes it may hold fewer
+/// bytes than the character it finishes. The output is sized for what the decoder can emit,
+/// which includes the bytes it is still holding: sized for this token's bytes alone, the
+/// completed character does not fit and is dropped without an error.
+fn decode_piece(decoder: &mut encoding_rs::Decoder, bytes: &[u8]) -> String {
+    let room = decoder
+        .max_utf8_buffer_length(bytes.len())
+        .unwrap_or(bytes.len().saturating_mul(3).saturating_add(4));
+    let mut piece = String::with_capacity(room);
+    let _ = decoder.decode_to_string(bytes, &mut piece, false);
+    piece
+}
+
+#[cfg(test)]
+mod decode_piece_tests {
+    use super::decode_piece;
+
+    fn joined(pieces: &[&[u8]]) -> String {
+        let mut decoder = encoding_rs::UTF_8.new_decoder();
+        pieces.iter().map(|bytes| decode_piece(&mut decoder, bytes)).collect()
+    }
+
+    #[test]
+    fn a_character_split_across_tokens_is_kept() {
+        // U+2115 is E2 84 95.
+        assert_eq!(joined(&[b"A ", &[0xE2], &[0x84], &[0x95], b" B"]), "A \u{2115} B");
+        assert_eq!(joined(&[b"A ", &[0xE2, 0x84], &[0x95], b" B"]), "A \u{2115} B");
+        assert_eq!(joined(&[b"A ", &[0xE2, 0x84, 0x95], b" B"]), "A \u{2115} B");
+        // A four-byte character finished by a one-byte token.
+        assert_eq!(joined(&[&[0xF0, 0x9D, 0x94], &[0xB8], b"!"]), "\u{1D538}!");
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_become_the_replacement_character() {
+        assert_eq!(joined(&[&[0xE2], b"A"]), "\u{FFFD}A");
     }
 }
