@@ -317,6 +317,23 @@ impl LlamaModel {
         str: &str,
         add_bos: AddBos,
     ) -> Result<Vec<LlamaToken>, StringToTokenError> {
+        self.str_to_token_with(str, add_bos, true)
+    }
+
+    /// Tokenize `str`, reading the text of a control token (`<|im_start|>`,
+    /// ...) as that token only when `parse_special` is set. Text from a
+    /// request is tokenized with `parse_special` off, so it cannot write a
+    /// control token of its own.
+    ///
+    /// # Errors
+    ///
+    /// - if [`str`] contains a null byte.
+    pub fn str_to_token_with(
+        &self,
+        str: &str,
+        add_bos: AddBos,
+        parse_special: bool,
+    ) -> Result<Vec<LlamaToken>, StringToTokenError> {
         let add_bos = match add_bos {
             AddBos::Always => true,
             AddBos::Never => false,
@@ -337,7 +354,7 @@ impl LlamaModel {
                 buffer.as_mut_ptr().cast::<llama_cpp_sys_2::llama_token>(),
                 buffer_capacity,
                 add_bos,
-                true,
+                parse_special,
             )
         };
 
@@ -353,7 +370,7 @@ impl LlamaModel {
                     buffer.as_mut_ptr().cast::<llama_cpp_sys_2::llama_token>(),
                     -size,
                     add_bos,
-                    true,
+                    parse_special,
                 )
             }
         } else {
