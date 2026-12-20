@@ -310,16 +310,38 @@ impl ChatFormat {
             .render
             .streaming_state_oaicompat()
             .map_err(|e| Error::ChatFormat(format!("starting the reply reader: {e}")))?;
-        Ok(ChatStream { state })
+        Ok(ChatStream { state, seen: String::new() })
     }
 
     fn parse_with(&self, text: &str, partial: bool) -> Result<ParsedReply> {
-        let json = self
-            .render
-            .parse_response_oaicompat(text, partial)
-            .map_err(|e| Error::ChatFormat(format!("reading the reply: {e}")))?;
+        let json = self.render.parse_response_oaicompat(text, partial).map_err(|e| {
+            warn_refused(text, &e);
+            Error::ChatFormat(format!("reading the reply: {e}"))
+        })?;
         ParsedReply::from_oaicompat(&serde_json::from_str(&json)?)
     }
+}
+
+/// How much of a refused reply the warning carries: its end, where the reader stopped.
+const REFUSED_TAIL_CHARS: usize = 400;
+
+/// The end of a reply, cut on a character boundary.
+fn reply_tail(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().rev().nth(max_chars.saturating_sub(1)) {
+        Some((at, _)) if max_chars > 0 => &text[at..],
+        _ if max_chars == 0 => "",
+        _ => text,
+    }
+}
+
+/// Say what the reader refused. Without the text the fault cannot be told from the log:
+/// the reader's own error is a status code.
+fn warn_refused(text: &str, error: &dyn std::fmt::Display) {
+    tracing::warn!(
+        reply_chars = text.chars().count(),
+        reply_tail = reply_tail(text, REFUSED_TAIL_CHARS),
+        "the reply could not be read: {error}"
+    );
 }
 
 impl ParsedReply {
@@ -371,6 +393,8 @@ impl ParsedReply {
 /// a tool call. Markup never reaches the answer or the reasoning.
 pub struct ChatStream {
     state: llama_cpp_2::openai::ChatParseStateOaicompat,
+    /// The reply so far, kept so a refusal can say what was refused.
+    seen: String,
 }
 
 impl std::fmt::Debug for ChatStream {
@@ -397,10 +421,11 @@ impl ChatStream {
     }
 
     fn update(&mut self, piece: &str, partial: bool) -> Result<Vec<ReplyDelta>> {
-        let diffs = self
-            .state
-            .update(piece, partial)
-            .map_err(|e| Error::ChatFormat(format!("reading the reply: {e}")))?;
+        self.seen.push_str(piece);
+        let diffs = self.state.update(piece, partial).map_err(|e| {
+            warn_refused(&self.seen, &e);
+            Error::ChatFormat(format!("reading the reply: {e}"))
+        })?;
         let mut deltas = Vec::new();
         for diff in diffs {
             let diff: Value = serde_json::from_str(&diff)?;
@@ -443,5 +468,19 @@ impl ReplyReader for ChatStream {
 
     fn finish(&mut self) -> Result<Vec<ReplyDelta>> {
         ChatStream::finish(self)
+    }
+}
+
+#[cfg(test)]
+mod reply_tail_tests {
+    use super::reply_tail;
+
+    #[test]
+    fn the_tail_is_cut_on_a_character_boundary() {
+        assert_eq!(reply_tail("abcdef", 3), "def");
+        assert_eq!(reply_tail("abc", 10), "abc");
+        assert_eq!(reply_tail("a\u{2115}b\u{2262}c", 3), "b\u{2262}c");
+        assert_eq!(reply_tail("abc", 0), "");
+        assert_eq!(reply_tail("", 5), "");
     }
 }
