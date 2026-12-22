@@ -559,20 +559,38 @@ mod onnx_backend {
         /// pair (grows by 1 step every iteration). Encoder pairs are
         /// recognised by the substring `.encoder.` in the name.
         is_encoder_cross: bool,
+        /// Shape of the empty cache fed on the prefill step, from the
+        /// input's declared dims: see [`empty_past_shape`].
+        empty_shape: [usize; 4],
+    }
+
+    /// The empty cache a merged decoder takes on its prefill step, from the
+    /// declared dims of a `past_key_values.*` input `[batch, heads, past, head_dim]`.
+    /// The past axis is always empty. A declared head count or head size is
+    /// kept, since exports that pin them refuse any other value; a dim left
+    /// open (`-1` or `0`) becomes 1.
+    pub(crate) fn empty_past_shape(dims: &[i64]) -> [usize; 4] {
+        let at = |i: usize| dims.get(i).copied().filter(|d| *d > 0).map_or(1, |d| d as usize);
+        [at(0), at(1), 0, at(3)]
     }
 
     fn discover_kv_bindings(session: &Session) -> Vec<KvCacheBinding> {
         let mut out = Vec::new();
-        let input_names: Vec<&str> = session.inputs().iter().map(|i| i.name()).collect();
         let output_names: Vec<&str> = session.outputs().iter().map(|o| o.name()).collect();
-        for inp in &input_names {
+        for input in session.inputs() {
+            let inp = input.name();
             if let Some(suffix) = inp.strip_prefix("past_key_values.") {
                 let present_name = format!("present.{}", suffix);
                 if output_names.iter().any(|o| *o == present_name) {
+                    let dims: Vec<i64> = match &input.dtype() {
+                        ort::value::ValueType::Tensor { shape, .. } => shape.iter().copied().collect(),
+                        _ => Vec::new(),
+                    };
                     out.push(KvCacheBinding {
-                        past_input_name: (*inp).to_string(),
+                        past_input_name: inp.to_string(),
                         present_output_name: present_name,
                         is_encoder_cross: suffix.contains(".encoder."),
+                        empty_shape: empty_past_shape(&dims),
                     });
                 }
             }
@@ -857,18 +875,9 @@ mod onnx_backend {
         }
     }
 
-    impl Transcriber for WhisperTranscriber {
-        fn transcribe(
-            &self,
-            audio_bytes: &[u8],
-            config: &TranscribeConfig,
-        ) -> Result<TranscribeResult> {
-            let start = Instant::now();
-            let pcm = decode_to_mono_16k(audio_bytes)?;
-            if pcm.is_empty() {
-                return Err(Error::InferenceError("empty audio".to_string()));
-            }
-
+    impl WhisperTranscriber {
+        /// One window of at most 30 seconds: encoder, prompt, greedy decode, text.
+        fn transcribe_window(&self, pcm: &[f32], config: &TranscribeConfig) -> Result<String> {
             // Encoder input: log-mel spectrogram [1, n_mels, N_FRAMES].
             let mel = log_mel_spectrogram(&pcm, self.n_mels);
             let encoder_input = Array3::<f32>::from_shape_vec((1, self.n_mels, N_FRAMES), mel)
@@ -930,14 +939,75 @@ mod onnx_backend {
                 .decode(&generated, true)
                 .map_err(|e| Error::InferenceError(format!("detokenize: {}", e)))?;
 
+            Ok(text)
+        }
+    }
+
+    /// Where a clip is cut into Whisper windows: at most 30 s each, every cut
+    /// placed at the quietest 100 ms in the last 5 s before the 30 s mark.
+    pub(crate) fn whisper_windows(pcm: &[f32]) -> Vec<(usize, usize)> {
+        const FRAME: usize = SAMPLE_RATE as usize / 10;
+        const SEARCH: usize = 5 * SAMPLE_RATE as usize;
+        let mut out = Vec::new();
+        let mut from = 0;
+        while from < pcm.len() {
+            let limit = from + N_SAMPLES;
+            if limit >= pcm.len() {
+                out.push((from, pcm.len()));
+                break;
+            }
+            let mut cut = limit;
+            let mut quietest = f32::INFINITY;
+            let mut at = limit - SEARCH;
+            while at + FRAME <= limit {
+                let energy: f32 = pcm[at..at + FRAME].iter().map(|x| x * x).sum();
+                if energy < quietest {
+                    quietest = energy;
+                    cut = at + FRAME / 2;
+                }
+                at += FRAME;
+            }
+            out.push((from, cut));
+            from = cut;
+        }
+        out
+    }
+
+    impl Transcriber for WhisperTranscriber {
+        fn transcribe(
+            &self,
+            audio_bytes: &[u8],
+            config: &TranscribeConfig,
+        ) -> Result<TranscribeResult> {
+            let start = Instant::now();
+            let pcm = decode_to_mono_16k(audio_bytes)?;
+            if pcm.is_empty() {
+                return Err(Error::InferenceError("empty audio".to_string()));
+            }
+
+            // Whisper reads 30 seconds at a time: a longer clip is read in
+            // windows, each cut at its quietest moment near the 30 s mark so a
+            // word is not split, and the texts are joined in order.
+            let mut segments = Vec::new();
+            let mut texts: Vec<String> = Vec::new();
+            for (from, to) in whisper_windows(&pcm) {
+                let text = self.transcribe_window(&pcm[from..to], config)?;
+                let text = text.trim().to_string();
+                if !text.is_empty() {
+                    segments.push(TranscriptSegment {
+                        text: text.clone(),
+                        start_seconds: Some(from as f32 / SAMPLE_RATE as f32),
+                        end_seconds: Some(to as f32 / SAMPLE_RATE as f32),
+                    });
+                    texts.push(text);
+                }
+            }
+
             Ok(TranscribeResult {
-                text,
-                segments: Vec::new(),
+                text: texts.join(" "),
+                segments,
                 language: config.language.clone(),
-                // The mel window is padded up to 30s, so a shorter clip bills
-                // for its own length and a longer one bills for the window the
-                // encoder actually saw.
-                audio_ms: samples_to_ms(pcm.len().min(N_SAMPLES)),
+                audio_ms: samples_to_ms(pcm.len()),
                 generation_time_ms: start.elapsed().as_millis() as u64,
             })
         }
@@ -1113,10 +1183,10 @@ mod onnx_backend {
         }
     }
 
-    /// Read a 3-D state shape `[L, 1, H]` from a declared session input.
+    /// Read a 3-D state shape `[L, B, H]` from a declared session input.
     /// Returns an error if the input is missing or has a non-3-D shape.
-    /// Dynamic dims (None) are not expected for these states in the
-    /// istupakov export and are rejected.
+    /// The batch axis may be left open (the v3 export does): one clip is
+    /// decoded at a time, so it is 1. Layers and hidden size must be declared.
     fn discover_state_shape(session: &Session, name: &str) -> Result<(usize, usize, usize)> {
         let input = session
             .inputs()
@@ -1150,7 +1220,53 @@ mod onnx_backend {
                 Ok(d as usize)
             }
         };
-        Ok((to_usize(dims[0])?, to_usize(dims[1])?, to_usize(dims[2])?))
+        Ok((to_usize(dims[0])?, state_batch(dims[1]), to_usize(dims[2])?))
+    }
+
+    /// The batch dim of a decoder state: as declared, or 1 when left open.
+    pub(crate) fn state_batch(d: i64) -> usize {
+        if d > 0 { d as usize } else { 1 }
+    }
+
+    #[cfg(test)]
+    mod shape_tests {
+        use super::{empty_past_shape, state_batch};
+
+        #[test]
+        fn prefill_cache_keeps_declared_heads_and_head_size() {
+            // onnx-community whisper-large-v3-turbo int8: [batch, 20, past, 64].
+            assert_eq!(empty_past_shape(&[-1, 20, -1, 64]), [1, 20, 0, 64]);
+        }
+
+        #[test]
+        fn prefill_cache_of_an_open_export_is_ones_with_an_empty_past() {
+            assert_eq!(empty_past_shape(&[-1, -1, -1, -1]), [1, 1, 0, 1]);
+            assert_eq!(empty_past_shape(&[]), [1, 1, 0, 1]);
+        }
+
+        #[test]
+        fn long_clips_are_cut_in_windows_of_at_most_thirty_seconds() {
+            use super::{whisper_windows, N_SAMPLES, SAMPLE_RATE};
+            let sr = SAMPLE_RATE as usize;
+            // 70 s of tone with silence from 27 s to 27.5 s: the first cut falls in it.
+            let mut pcm = vec![0.5f32; 70 * sr];
+            for x in &mut pcm[27 * sr..27 * sr + sr / 2] { *x = 0.0; }
+            let w = whisper_windows(&pcm);
+            assert!(w.iter().all(|(a, b)| b - a <= N_SAMPLES && b > a));
+            assert_eq!(w.first().unwrap().0, 0);
+            assert_eq!(w.last().unwrap().1, pcm.len());
+            assert!(w.windows(2).all(|p| p[0].1 == p[1].0));
+            let first_cut = w[0].1;
+            assert!(first_cut > 27 * sr && first_cut < 27 * sr + sr / 2, "cut at {first_cut}");
+            assert_eq!(whisper_windows(&pcm[..10 * sr]), vec![(0, 10 * sr)]);
+        }
+
+        #[test]
+        fn state_batch_left_open_is_one() {
+            assert_eq!(state_batch(-1), 1);
+            assert_eq!(state_batch(0), 1);
+            assert_eq!(state_batch(1), 1);
+        }
     }
 
     impl Transcriber for ParakeetTranscriber {
@@ -2114,21 +2230,10 @@ mod onnx_backend {
 
             // KV cache feed.
             for (i, binding) in kv_bindings.iter().enumerate() {
-                let payload = if use_cache {
-                    past_kv[i].clone()
-                } else {
-                    // Pre-fill step: feed an empty placeholder buffer
-                    // shaped [1, num_heads, 0, head_dim]. We don't know
-                    // num_heads/head_dim ahead of time — but the merged
-                    // decoder declares the input dims dynamic, and ORT
-                    // accepts an empty length-0 axis. Construct from the
-                    // binding's first present output shape after step 0
-                    // is impossible (chicken-and-egg), so we feed a
-                    // 4-D zero tensor of shape [1, 1, 0, 1] which the
-                    // model ignores when use_cache_branch=false.
-                    Some((vec![1, 1, 0, 1], Vec::<f32>::new()))
-                };
-                let (shape, data) = payload.unwrap_or((vec![1, 1, 0, 1], Vec::new()));
+                // Prefill: an empty cache in the shape the decoder declares
+                // (the model ignores it when use_cache_branch is false).
+                let empty = || (binding.empty_shape.iter().map(|d| *d as i64).collect::<Vec<i64>>(), Vec::<f32>::new());
+                let (shape, data) = if use_cache { past_kv[i].clone().unwrap_or_else(empty) } else { empty() };
                 let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
                 let arr = Array4::<f32>::from_shape_vec((dims[0], dims[1], dims[2], dims[3]), data)
                     .map_err(|e| {
