@@ -31,6 +31,11 @@ fn main() {
         eprintln!("usage: transcribe <whisper-large-v3-turbo|parakeet> <model-dir> <audio> [language]");
         std::process::exit(2);
     }
+    // CPU only: no accelerators declared.
+    praecise_onnx::session::install(
+        praecise_onnx::session::OnnxSettings::resolve(&praecise_onnx::session::OnnxConfig::default(), 8),
+        praecise_onnx::session::Gpus::default(),
+    );
     let dir = Path::new(&a[2]);
     let model: Box<dyn Transcriber> = match a[1].as_str() {
         "whisper-large-v3-turbo" => Box::new(
