@@ -559,20 +559,38 @@ mod onnx_backend {
         /// pair (grows by 1 step every iteration). Encoder pairs are
         /// recognised by the substring `.encoder.` in the name.
         is_encoder_cross: bool,
+        /// Shape of the empty cache fed on the prefill step, from the
+        /// input's declared dims: see [`empty_past_shape`].
+        empty_shape: [usize; 4],
+    }
+
+    /// The empty cache a merged decoder takes on its prefill step, from the
+    /// declared dims of a `past_key_values.*` input `[batch, heads, past, head_dim]`.
+    /// The past axis is always empty. A declared head count or head size is
+    /// kept, since exports that pin them refuse any other value; a dim left
+    /// open (`-1` or `0`) becomes 1.
+    pub(crate) fn empty_past_shape(dims: &[i64]) -> [usize; 4] {
+        let at = |i: usize| dims.get(i).copied().filter(|d| *d > 0).map_or(1, |d| d as usize);
+        [at(0), at(1), 0, at(3)]
     }
 
     fn discover_kv_bindings(session: &Session) -> Vec<KvCacheBinding> {
         let mut out = Vec::new();
-        let input_names: Vec<&str> = session.inputs().iter().map(|i| i.name()).collect();
         let output_names: Vec<&str> = session.outputs().iter().map(|o| o.name()).collect();
-        for inp in &input_names {
+        for input in session.inputs() {
+            let inp = input.name();
             if let Some(suffix) = inp.strip_prefix("past_key_values.") {
                 let present_name = format!("present.{}", suffix);
                 if output_names.iter().any(|o| *o == present_name) {
+                    let dims: Vec<i64> = match &input.dtype() {
+                        ort::value::ValueType::Tensor { shape, .. } => shape.iter().copied().collect(),
+                        _ => Vec::new(),
+                    };
                     out.push(KvCacheBinding {
-                        past_input_name: (*inp).to_string(),
+                        past_input_name: inp.to_string(),
                         present_output_name: present_name,
                         is_encoder_cross: suffix.contains(".encoder."),
+                        empty_shape: empty_past_shape(&dims),
                     });
                 }
             }
@@ -1113,10 +1131,10 @@ mod onnx_backend {
         }
     }
 
-    /// Read a 3-D state shape `[L, 1, H]` from a declared session input.
+    /// Read a 3-D state shape `[L, B, H]` from a declared session input.
     /// Returns an error if the input is missing or has a non-3-D shape.
-    /// Dynamic dims (None) are not expected for these states in the
-    /// istupakov export and are rejected.
+    /// The batch axis may be left open (the v3 export does): one clip is
+    /// decoded at a time, so it is 1. Layers and hidden size must be declared.
     fn discover_state_shape(session: &Session, name: &str) -> Result<(usize, usize, usize)> {
         let input = session
             .inputs()
@@ -1150,7 +1168,36 @@ mod onnx_backend {
                 Ok(d as usize)
             }
         };
-        Ok((to_usize(dims[0])?, to_usize(dims[1])?, to_usize(dims[2])?))
+        Ok((to_usize(dims[0])?, state_batch(dims[1]), to_usize(dims[2])?))
+    }
+
+    /// The batch dim of a decoder state: as declared, or 1 when left open.
+    pub(crate) fn state_batch(d: i64) -> usize {
+        if d > 0 { d as usize } else { 1 }
+    }
+
+    #[cfg(test)]
+    mod shape_tests {
+        use super::{empty_past_shape, state_batch};
+
+        #[test]
+        fn prefill_cache_keeps_declared_heads_and_head_size() {
+            // onnx-community whisper-large-v3-turbo int8: [batch, 20, past, 64].
+            assert_eq!(empty_past_shape(&[-1, 20, -1, 64]), [1, 20, 0, 64]);
+        }
+
+        #[test]
+        fn prefill_cache_of_an_open_export_is_ones_with_an_empty_past() {
+            assert_eq!(empty_past_shape(&[-1, -1, -1, -1]), [1, 1, 0, 1]);
+            assert_eq!(empty_past_shape(&[]), [1, 1, 0, 1]);
+        }
+
+        #[test]
+        fn state_batch_left_open_is_one() {
+            assert_eq!(state_batch(-1), 1);
+            assert_eq!(state_batch(0), 1);
+            assert_eq!(state_batch(1), 1);
+        }
     }
 
     impl Transcriber for ParakeetTranscriber {
@@ -2114,21 +2161,10 @@ mod onnx_backend {
 
             // KV cache feed.
             for (i, binding) in kv_bindings.iter().enumerate() {
-                let payload = if use_cache {
-                    past_kv[i].clone()
-                } else {
-                    // Pre-fill step: feed an empty placeholder buffer
-                    // shaped [1, num_heads, 0, head_dim]. We don't know
-                    // num_heads/head_dim ahead of time — but the merged
-                    // decoder declares the input dims dynamic, and ORT
-                    // accepts an empty length-0 axis. Construct from the
-                    // binding's first present output shape after step 0
-                    // is impossible (chicken-and-egg), so we feed a
-                    // 4-D zero tensor of shape [1, 1, 0, 1] which the
-                    // model ignores when use_cache_branch=false.
-                    Some((vec![1, 1, 0, 1], Vec::<f32>::new()))
-                };
-                let (shape, data) = payload.unwrap_or((vec![1, 1, 0, 1], Vec::new()));
+                // Prefill: an empty cache in the shape the decoder declares
+                // (the model ignores it when use_cache_branch is false).
+                let empty = || (binding.empty_shape.iter().map(|d| *d as i64).collect::<Vec<i64>>(), Vec::<f32>::new());
+                let (shape, data) = if use_cache { past_kv[i].clone().unwrap_or_else(empty) } else { empty() };
                 let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
                 let arr = Array4::<f32>::from_shape_vec((dims[0], dims[1], dims[2], dims[3]), data)
                     .map_err(|e| {
