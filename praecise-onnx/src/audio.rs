@@ -875,18 +875,9 @@ mod onnx_backend {
         }
     }
 
-    impl Transcriber for WhisperTranscriber {
-        fn transcribe(
-            &self,
-            audio_bytes: &[u8],
-            config: &TranscribeConfig,
-        ) -> Result<TranscribeResult> {
-            let start = Instant::now();
-            let pcm = decode_to_mono_16k(audio_bytes)?;
-            if pcm.is_empty() {
-                return Err(Error::InferenceError("empty audio".to_string()));
-            }
-
+    impl WhisperTranscriber {
+        /// One window of at most 30 seconds: encoder, prompt, greedy decode, text.
+        fn transcribe_window(&self, pcm: &[f32], config: &TranscribeConfig) -> Result<String> {
             // Encoder input: log-mel spectrogram [1, n_mels, N_FRAMES].
             let mel = log_mel_spectrogram(&pcm, self.n_mels);
             let encoder_input = Array3::<f32>::from_shape_vec((1, self.n_mels, N_FRAMES), mel)
@@ -948,14 +939,75 @@ mod onnx_backend {
                 .decode(&generated, true)
                 .map_err(|e| Error::InferenceError(format!("detokenize: {}", e)))?;
 
+            Ok(text)
+        }
+    }
+
+    /// Where a clip is cut into Whisper windows: at most 30 s each, every cut
+    /// placed at the quietest 100 ms in the last 5 s before the 30 s mark.
+    pub(crate) fn whisper_windows(pcm: &[f32]) -> Vec<(usize, usize)> {
+        const FRAME: usize = SAMPLE_RATE as usize / 10;
+        const SEARCH: usize = 5 * SAMPLE_RATE as usize;
+        let mut out = Vec::new();
+        let mut from = 0;
+        while from < pcm.len() {
+            let limit = from + N_SAMPLES;
+            if limit >= pcm.len() {
+                out.push((from, pcm.len()));
+                break;
+            }
+            let mut cut = limit;
+            let mut quietest = f32::INFINITY;
+            let mut at = limit - SEARCH;
+            while at + FRAME <= limit {
+                let energy: f32 = pcm[at..at + FRAME].iter().map(|x| x * x).sum();
+                if energy < quietest {
+                    quietest = energy;
+                    cut = at + FRAME / 2;
+                }
+                at += FRAME;
+            }
+            out.push((from, cut));
+            from = cut;
+        }
+        out
+    }
+
+    impl Transcriber for WhisperTranscriber {
+        fn transcribe(
+            &self,
+            audio_bytes: &[u8],
+            config: &TranscribeConfig,
+        ) -> Result<TranscribeResult> {
+            let start = Instant::now();
+            let pcm = decode_to_mono_16k(audio_bytes)?;
+            if pcm.is_empty() {
+                return Err(Error::InferenceError("empty audio".to_string()));
+            }
+
+            // Whisper reads 30 seconds at a time: a longer clip is read in
+            // windows, each cut at its quietest moment near the 30 s mark so a
+            // word is not split, and the texts are joined in order.
+            let mut segments = Vec::new();
+            let mut texts: Vec<String> = Vec::new();
+            for (from, to) in whisper_windows(&pcm) {
+                let text = self.transcribe_window(&pcm[from..to], config)?;
+                let text = text.trim().to_string();
+                if !text.is_empty() {
+                    segments.push(TranscriptSegment {
+                        text: text.clone(),
+                        start_seconds: Some(from as f32 / SAMPLE_RATE as f32),
+                        end_seconds: Some(to as f32 / SAMPLE_RATE as f32),
+                    });
+                    texts.push(text);
+                }
+            }
+
             Ok(TranscribeResult {
-                text,
-                segments: Vec::new(),
+                text: texts.join(" "),
+                segments,
                 language: config.language.clone(),
-                // The mel window is padded up to 30s, so a shorter clip bills
-                // for its own length and a longer one bills for the window the
-                // encoder actually saw.
-                audio_ms: samples_to_ms(pcm.len().min(N_SAMPLES)),
+                audio_ms: samples_to_ms(pcm.len()),
                 generation_time_ms: start.elapsed().as_millis() as u64,
             })
         }
@@ -1190,6 +1242,23 @@ mod onnx_backend {
         fn prefill_cache_of_an_open_export_is_ones_with_an_empty_past() {
             assert_eq!(empty_past_shape(&[-1, -1, -1, -1]), [1, 1, 0, 1]);
             assert_eq!(empty_past_shape(&[]), [1, 1, 0, 1]);
+        }
+
+        #[test]
+        fn long_clips_are_cut_in_windows_of_at_most_thirty_seconds() {
+            use super::{whisper_windows, N_SAMPLES, SAMPLE_RATE};
+            let sr = SAMPLE_RATE as usize;
+            // 70 s of tone with silence from 27 s to 27.5 s: the first cut falls in it.
+            let mut pcm = vec![0.5f32; 70 * sr];
+            for x in &mut pcm[27 * sr..27 * sr + sr / 2] { *x = 0.0; }
+            let w = whisper_windows(&pcm);
+            assert!(w.iter().all(|(a, b)| b - a <= N_SAMPLES && b > a));
+            assert_eq!(w.first().unwrap().0, 0);
+            assert_eq!(w.last().unwrap().1, pcm.len());
+            assert!(w.windows(2).all(|p| p[0].1 == p[1].0));
+            let first_cut = w[0].1;
+            assert!(first_cut > 27 * sr && first_cut < 27 * sr + sr / 2, "cut at {first_cut}");
+            assert_eq!(whisper_windows(&pcm[..10 * sr]), vec![(0, 10 * sr)]);
         }
 
         #[test]
