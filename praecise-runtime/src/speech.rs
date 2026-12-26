@@ -31,7 +31,8 @@ use crate::error::{Error, Result};
 pub struct SpeechRequest<'a> {
     /// The text.
     pub text: &'a str,
-    /// Reference audio of the voice, where the model takes one.
+    /// The voice: reference audio where the model takes it, or one of its
+    /// own from [`MtmdContext::voice`].
     pub speaker_reference: Option<&'a MtmdBitmap>,
     /// Language, where the model takes one.
     pub language: Option<&'a str>,
@@ -162,12 +163,15 @@ pub fn synthesize(
     request: &SpeechRequest<'_>,
     mut on_chunk: impl FnMut(u32, &[f32]) -> ControlFlow<()>,
 ) -> Result<Speech> {
-    match mtmd.gen_audio_type().map_err(inference)? {
+    match mtmd.gen_audio_type() {
         MtmdGenAudioType::None => return Err(inference("the projector does not generate audio")),
-        MtmdGenAudioType::Qwen3Omni => {
+        MtmdGenAudioType::Reply => {
             return Err(inference("this projector speaks a reading model's reply, not raw text"));
         }
-        MtmdGenAudioType::Qwen3Tts | MtmdGenAudioType::PocketTts => {}
+        MtmdGenAudioType::Duplex => {
+            return Err(inference("this projector answers an audio stream, not raw text"));
+        }
+        MtmdGenAudioType::Text => {}
     }
     ctx.clear_kv_cache();
     let n_batch = i32::try_from(ctx.n_batch()).unwrap_or(i32::MAX);
@@ -216,8 +220,11 @@ fn finish(
     mut interrupted: bool,
     on_chunk: &mut impl FnMut(u32, &[f32]) -> ControlFlow<()>,
 ) -> Result<Speech> {
-    if !interrupted && flush(generator, &mut sent, on_chunk)?.is_break() {
-        interrupted = true;
+    if !interrupted {
+        generator.flush().map_err(inference)?;
+        if flush(generator, &mut sent, on_chunk)?.is_break() {
+            interrupted = true;
+        }
     }
     let (sample_rate, pcm) = generator.pcm().map_err(inference)?;
     // an interrupted utterance ends where the listener stopped it
@@ -289,7 +296,7 @@ pub fn speak_reply(
     mut reply: impl FnMut() -> Result<ReplyText>,
     mut on_chunk: impl FnMut(u32, &[f32]) -> ControlFlow<()>,
 ) -> Result<Speech> {
-    if mtmd.gen_audio_type().map_err(inference)? != MtmdGenAudioType::Qwen3Omni {
+    if mtmd.gen_audio_type() != MtmdGenAudioType::Reply {
         return Err(inference("the projector does not speak a reading model's reply"));
     }
     ctx.clear_kv_cache();
