@@ -2331,6 +2331,8 @@ mod onnx_backend {
     }
 }
 
+pub use preprocessing::decode_to_mono_16k;
+
 pub use onnx_backend::{
     CanaryTranscriber, MoonshineTranscriber, ParakeetTranscriber, WhisperTranscriber,
 };

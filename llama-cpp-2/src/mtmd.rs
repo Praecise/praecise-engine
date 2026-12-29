@@ -1100,13 +1100,13 @@ pub enum MtmdEvalError {
 pub enum MtmdGenAudioType {
     /// The projector does not generate audio.
     None,
-    /// Qwen3-TTS: discrete speech codes decoded to a waveform.
-    Qwen3Tts,
-    /// Pocket TTS: continuous latents decoded to a waveform.
-    PocketTts,
-    /// Qwen3-Omni talker: speaks the reply of the model it is paired with,
+    /// The projector speaks (or sings) the text it is given.
+    Text,
+    /// The projector speaks the reply of the model it is paired with,
     /// conditioned on that model's turn rather than on raw text.
-    Qwen3Omni,
+    Reply,
+    /// The projector answers an audio stream while it listens to it.
+    Duplex,
 }
 
 impl MtmdContext {
@@ -1174,20 +1174,39 @@ impl MtmdContext {
         Ok((rate, pcm))
     }
 
-    /// The kind of audio this projector generates.
-    ///
-    /// # Errors
-    ///
-    /// When the backend reports a kind this wrapper does not know.
-    pub fn gen_audio_type(&self) -> Result<MtmdGenAudioType, MtmdGenAudioError> {
+    /// The kind of audio this projector generates. Every family is driven
+    /// through the same calls, so one the backend adds speaks text here
+    /// without a change.
+    #[must_use]
+    pub fn gen_audio_type(&self) -> MtmdGenAudioType {
         let info = unsafe { llama_cpp_sys_2::mtmd_gen_audio_get_info(self.context.as_ptr()) };
         match info.type_ {
-            llama_cpp_sys_2::MTMD_GEN_AUDIO_TYPE_NONE => Ok(MtmdGenAudioType::None),
-            llama_cpp_sys_2::MTMD_GEN_AUDIO_TYPE_QWEN3TTS => Ok(MtmdGenAudioType::Qwen3Tts),
-            llama_cpp_sys_2::MTMD_GEN_AUDIO_TYPE_POCKETTTS => Ok(MtmdGenAudioType::PocketTts),
-            llama_cpp_sys_2::MTMD_GEN_AUDIO_TYPE_QWEN3OMNI => Ok(MtmdGenAudioType::Qwen3Omni),
-            other => Err(MtmdGenAudioError::UnknownType(i64::from(other))),
+            llama_cpp_sys_2::MTMD_GEN_AUDIO_TYPE_NONE => MtmdGenAudioType::None,
+            llama_cpp_sys_2::MTMD_GEN_AUDIO_TYPE_QWEN3OMNI => MtmdGenAudioType::Reply,
+            llama_cpp_sys_2::MTMD_GEN_AUDIO_TYPE_MOSHI => MtmdGenAudioType::Duplex,
+            _ => MtmdGenAudioType::Text,
         }
+    }
+
+    /// Names of the voices that come with the model, its default first.
+    #[must_use]
+    pub fn voices(&self) -> Vec<String> {
+        (0..)
+            .map_while(|i| {
+                let name = unsafe { llama_cpp_sys_2::mtmd_gen_audio_voice_name(self.context.as_ptr(), i) };
+                (!name.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned())
+            })
+            .collect()
+    }
+
+    /// The voice `name` that comes with the model (any case), to pass as
+    /// [`MtmdGenAudioInput::speaker_reference`]; `None` when it has no such
+    /// voice.
+    #[must_use]
+    pub fn voice(&self, name: &str) -> Option<MtmdBitmap> {
+        let name = CString::new(name).ok()?;
+        let bitmap = unsafe { llama_cpp_sys_2::mtmd_gen_audio_get_voice(self.context.as_ptr(), name.as_ptr()) };
+        NonNull::new(bitmap).map(|bitmap| MtmdBitmap { bitmap })
     }
 }
 
@@ -1196,7 +1215,8 @@ impl MtmdContext {
 pub struct MtmdGenAudioInput<'a> {
     /// The text.
     pub text: &'a str,
-    /// Reference audio of the voice to speak in, where the model takes one.
+    /// The voice to speak in: reference audio where the model takes it, or
+    /// one of its own from [`MtmdContext::voice`].
     pub speaker_reference: Option<&'a MtmdBitmap>,
     /// Language, where the model takes one.
     pub language: Option<&'a str>,
@@ -1429,6 +1449,18 @@ impl MtmdGenAudio {
         })
     }
 
+    /// Decode the frames still held back, once the last one is made.
+    ///
+    /// # Errors
+    ///
+    /// When the backend fails to decode them.
+    pub fn flush(&mut self) -> Result<(), MtmdGenAudioError> {
+        match unsafe { llama_cpp_sys_2::mtmd_helper_gen_audio_flush(self.ptr.as_ptr()) } {
+            0 => Ok(()),
+            code => Err(MtmdGenAudioError::Step(code)),
+        }
+    }
+
     /// The waveform made so far: its sample rate and its mono samples in
     /// [-1, 1].
     ///
@@ -1479,9 +1511,6 @@ pub enum MtmdGenAudioError {
     /// A step failed with the backend's code.
     #[error("audio generation step failed with code {0}")]
     Step(i32),
-    /// The backend reported an audio kind this wrapper does not know.
-    #[error("unknown generated-audio kind {0}")]
-    UnknownType(i64),
     /// Text or language held a NUL byte.
     #[error("text holds a NUL byte: {0}")]
     Nul(#[from] std::ffi::NulError),
