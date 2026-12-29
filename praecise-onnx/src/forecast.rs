@@ -218,10 +218,8 @@ mod onnx_backend {
             })
         }
 
-        /// Truncate or right-pad a history to exactly `context_length`.
-        /// Right-padding uses the last observed value (carry-forward) so
-        /// the model sees a flat tail rather than zeros, which most
-        /// foundation models handle better.
+        /// Keep the latest observations and left-pad short histories
+        /// with the earliest observation.
         fn fit_history(&self, history: &[f32]) -> Vec<f32> {
             if history.len() >= self.context_length {
                 history[history.len() - self.context_length..].to_vec()
@@ -878,14 +876,12 @@ mod onnx_backend {
             }
 
             let start = Instant::now();
-            let fitted = self.fit_history(history);
-            // Tile the fitted history across the batch dimension. For
-            // single-batch models this is a single copy; for flip-invariant
-            // exports (TimesFM 2.5 requires batch=2) the same row is
-            // repeated and the output is read from row 0.
-            let mut tiled = Vec::with_capacity(self.batch_size * self.context_length);
-            for _ in 0..self.batch_size {
-                tiled.extend_from_slice(&fitted);
+            // The common one-row case moves the fitted history into the
+            // input directly. Flip-invariant exports need identical rows.
+            let mut tiled = self.fit_history(history);
+            tiled.reserve((self.batch_size - 1) * self.context_length);
+            for _ in 1..self.batch_size {
+                tiled.extend_from_within(..self.context_length);
             }
             let arr = Array2::<f32>::from_shape_vec((self.batch_size, self.context_length), tiled)
                 .map_err(|e| Error::InferenceError(format!("input shape: {}", e)))?;
@@ -909,8 +905,13 @@ mod onnx_backend {
                 let (shape, data) = out_value
                     .try_extract_tensor::<f32>()
                     .map_err(|e| Error::InferenceError(format!("ORT extract: {}", e)))?;
-                // `Shape` derefs to `&[i64]`; copy out so we can drop the lock.
-                (shape.iter().copied().collect(), data.to_vec())
+                // Only row zero is consumed. Release the session before
+                // transposing the quantiles, without copying other rows.
+                let first = match shape.first().copied() {
+                    Some(b) if b > 0 => data.len() / b as usize,
+                    _ => 0,
+                };
+                (shape.iter().copied().collect(), data[..first].to_vec())
             };
 
             // Expect [B, horizon] or [B, horizon, n_quantiles] where B is

@@ -14,8 +14,9 @@
 //!   shares.
 //!
 //! Every session is built through [`session::build_onnx_session`], which
-//! registers the execution provider the machine's GPU needs and refuses to
-//! load a model it cannot accelerate rather than running it on the CPU.
+//! requires the planned execution providers to register. Individual nodes
+//! may still run on the CPU unless [`session::ExecutionOptions`] forbids
+//! ONNX Runtime CPU fallback. A provider can also use its own CPU kernels.
 //! The host declares the GPUs once with [`session::install`].
 //! A host that parses model files in a confined process first installs that
 //! check with [`session::set_admission`] and runs it there with

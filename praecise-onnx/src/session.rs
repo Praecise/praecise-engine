@@ -5,11 +5,9 @@
 //! [`Session`] through [`build_onnx_session`].
 //!
 //! Execution providers are chosen from the accelerators the host declares
-//! through [`install`], never from per-model configuration. One rule holds
-//! for every vendor: a machine with a GPU runs its sessions on that GPU, and
-//! a binary that cannot do so refuses instead of running them on the CPU.
-//! [`verify_accelerators`] fails at startup and every model load fails with
-//! the cause, which names the build that would work.
+//! through [`install`]. [`verify_accelerators`] checks provider availability.
+//! Registration alone cannot prove node placement. For a graph coverage
+//! test, use [`set_execution_options`] with CPU fallback disabled.
 //!
 //! | GPU | Provider, by the feature the binary was built with |
 //! |---|---|
@@ -139,6 +137,26 @@ impl OnnxSettings {
 static SETTINGS: OnceLock<OnnxSettings> = OnceLock::new();
 static GPUS: OnceLock<Gpus> = OnceLock::new();
 static ADMISSION: OnceLock<Admission> = OnceLock::new();
+
+/// Optional execution-provider controls for every model family. Defaults
+/// preserve the existing provider configuration and mixed execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecutionOptions {
+    /// Require every node to be handled without ORT's CPU fallback.
+    /// A provider such as Core ML can itself schedule work on the CPU.
+    pub require_full_provider: bool,
+    /// Request Core ML MLProgram and FastPrediction for repeated calls.
+    /// This can increase model preparation time and memory use.
+    pub coreml_fast_prediction: bool,
+}
+
+static EXECUTION: OnceLock<ExecutionOptions> = OnceLock::new();
+
+/// Call before opening the first ONNX session. Returns false if the
+/// process already chose its options or started building sessions.
+pub fn set_execution_options(options: ExecutionOptions) -> bool {
+    EXECUTION.set(options).is_ok()
+}
 
 /// A host check every model file passes before ONNX Runtime opens it, such
 /// as a parse in a confined process. It returns why the file is refused.
@@ -303,6 +321,7 @@ fn qnn_backend(name: &str) -> String {
 fn register(
     accelerator: Accelerator,
     builder: &mut SessionBuilder,
+    options: ExecutionOptions,
 ) -> std::result::Result<(), ort::Error> {
     match accelerator {
         #[cfg(feature = "cuda")]
@@ -332,7 +351,17 @@ fn register(
         #[cfg(feature = "vitis")]
         Accelerator::VitisAi => Vitis::default().register(builder),
         #[cfg(feature = "coreml")]
-        Accelerator::CoreMl => CoreML::default().register(builder),
+        Accelerator::CoreMl => {
+            use ort::ep::coreml::{ComputeUnits, ModelFormat, SpecializationStrategy};
+            let mut provider = CoreML::default();
+            if options.coreml_fast_prediction {
+                provider = provider
+                    .with_model_format(ModelFormat::MLProgram)
+                    .with_compute_units(ComputeUnits::All)
+                    .with_specialization_strategy(SpecializationStrategy::FastPrediction);
+            }
+            provider.register(builder)
+        }
         #[cfg(feature = "directml")]
         Accelerator::DirectMl => DirectML::default().register(builder),
         #[cfg(feature = "webgpu")]
@@ -390,9 +419,18 @@ fn session_builder(settings: &OnnxSettings, directml: bool) -> Result<SessionBui
 /// installed [`Admission`] check refuses the file.
 pub fn build_onnx_session(path: impl AsRef<Path>, what: &str) -> Result<Session> {
     let plan = accelerators()?;
+    let options = *EXECUTION.get_or_init(ExecutionOptions::default);
     let mut builder = session_builder(&settings(), plan.contains(&Accelerator::DirectMl))?;
+    if options.require_full_provider {
+        if plan.is_empty() {
+            return Err(Error::ProviderNotAvailable("full provider coverage requires an accelerator".into()));
+        }
+        builder = builder.with_disable_cpu_fallback().map_err(|e| {
+            Error::ProviderNotAvailable(format!("disabling CPU fallback for {what}: {e}"))
+        })?;
+    }
     for accelerator in plan {
-        register(*accelerator, &mut builder).map_err(|e| {
+        register(*accelerator, &mut builder, options).map_err(|e| {
             Error::ProviderNotAvailable(format!(
                 "{} execution provider failed to register for the {what}: {e}; refusing to load \
                  it on the CPU",
