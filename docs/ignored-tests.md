@@ -1,11 +1,18 @@
 # Ignored tests
 
-Every `#[ignore]` test in the engine crates, by file. Each needs something the default
-`cargo test` run does not have (a model, fixtures, or the hardware being measured), so it runs
-under a named gate job instead. Regenerate with the script in this file's git history; keep it
-in step when a test is added or removed.
+The engine crates and ds4 bindings contain 178 ignored tests in 70 files.
+They cover model fixtures, device checks and benchmarks. Run a specific
+test with its prerequisites. A normal test run skips these cases.
 
-174 tests in 67 files, including the ds4 Metal dispatch check.
+## Local acceleration checks
+
+| Command or guide | What runs |
+|---|---|
+| `scripts/check-gpu.sh metal` or `scripts/check-gpu.sh cuda` | Sparse 3D and masked attention checks |
+| `CHECK_VIDEO=1 scripts/check-gpu.sh metal bench` | The graph checks plus matrix, attention, FLUX.3 and Wan timings. Substitute `cuda` on NVIDIA. |
+| [Runtime test commands](../praecise-runtime/README.md#verify-the-workload) | Packed embeddings and typed decisions with local GGUF weights |
+| [Provider test](../praecise-onnx/README.md#validate-a-provider) | Forecast fixture with ONNX Runtime CPU fallback disabled |
+| [Expert tests](../praecise-moe/README.md#start-with-one-host) | Local worker parity and packed GPU matrix multiplication |
 
 ## Named jobs
 
@@ -27,6 +34,9 @@ in step when a test is added or removed.
 
 ## `praecise-diffusion/src/cosmos3/parity.rs` (1)
 - `cosmos3_mot_parity`: needs PRAECISE_COSMOS3_MOT_PARITY fixtures
+
+## `praecise-diffusion/src/flux3.rs` (1)
+- `bench_stream_times` times repeated FLUX.3 timestep features against the per-token calculation.
 
 ## `praecise-diffusion/src/flux3/image/parity.rs` (3)
 - `flux3_image_parity_f32`: needs the reference fixtures
@@ -200,7 +210,8 @@ in step when a test is added or removed.
 ## `praecise-diffusion/src/wan_dit/parity.rs` (1)
 - `wan_dit_parity`: needs PRAECISE_WAN_DIT_PARITY fixtures
 
-## `praecise-diffusion/src/wan_dit.rs` (1)
+## `praecise-diffusion/src/wan_dit.rs` (2)
+- `bench_patch_times` compares grouped and per-patch timestep preparation on the CPU.
 - `bench_wan_dit_step`: a timing, run on the hardware being measured
 
 ## `praecise-diffusion/src/wan_video/parity.rs` (3)
@@ -221,6 +232,9 @@ in step when a test is added or removed.
 
 ## `praecise-onnx/src/text_embedding.rs` (1)
 - `an_onnx_encoder_matches_its_source_checkpoint`: needs an encoder and its reference vectors: PRAECISE_ENCODER_*
+
+## `praecise-onnx/tests/accelerated_forecast.rs` (1)
+- `forecast_without_ort_cpu_fallback` requires an accelerator with a compatible ONNX Runtime provider.
 
 ## `praecise-onnx/tests/families.rs` (5)
 - `detection_rf_detr_returns_well_formed_boxes`: needs RF-DETR nano: PRAECISE_DETR_ONNX
@@ -264,6 +278,9 @@ in step when a test is added or removed.
 ## `praecise-runtime/tests/embed_media_parity.rs` (1)
 - `pooled_embeddings_match_the_source_checkpoint`: needs the embedder weights and reference: PRAECISE_EMBED_GGUF, PRAECISE_EMBED_MMPROJ and PRAECISE_EMBED_MEDIA
 
+## `praecise-runtime/tests/embed_packed.rs` (1)
+- `packed_vectors_follow_serial_inputs_across_batches` requires a dense chat decoder in `PRAECISE_TEST_KV_MODEL`. Set `PRAECISE_TEST_GPU_LAYERS` to request offload.
+
 ## `praecise-runtime/tests/hunyuan_image3_parity.rs` (1)
 - `hunyuan_image3_matches_the_reference_model`: needs the converted tiny checkpoint: PRAECISE_HY3_GGUF and PRAECISE_HY3_FIXTURES
 
@@ -302,7 +319,7 @@ in step when a test is added or removed.
 ## `praecise-train/tests/round.rs` (1)
 - `rounds_replay_bitwise_and_resume_from_a_saved_state`: needs PRAECISE_TRAIN_MODEL
 
-## `praecise-runtime/src/llama_backend.rs` (decide)
+## `praecise-runtime/src/llama_backend.rs` (1)
 - `decide_reads_option_probabilities_from_a_real_model`: needs a small instruct GGUF (`PRAECISE_TEST_DECIDE_MODEL`); run with `--features bundled-llama -- --ignored`
 
 
@@ -319,7 +336,8 @@ in step when a test is added or removed.
 - `benchmark_worker_count` is a synthetic release timing. See [the worker guide](distributed-experts.md).
 
 ## `praecise-diffusion/src/gemma4.rs` (2)
-- `gemma4_parity_f32` and `gemma4_parity_bf16` need reference fixtures.
+- `gemma4_parity_f32` needs the reference fixtures in `PRAECISE_GEMMA4_PARITY`.
+- `gemma4_parity_bf16` needs the reference fixtures in `PRAECISE_GEMMA4_PARITY`.
 
 ## `praecise-diffusion/src/ltx2/pipeline.rs` (1)
 - `ltx25_checkpoint_loads_and_encodes_a_prompt` requires an LTX-2.5 checkpoint.

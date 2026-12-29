@@ -18,14 +18,19 @@ Every row carries one of five words. They are not interchangeable.
 | **compiled** | Type-checked against the vendor's API. It is not linked against the vendor's runtime. |
 | **wired** | The feature exists and sets the upstream switch. It has not been built here, usually because it needs the vendor's SDK. |
 
-NVIDIA has the full verification including speculative decode. Apple silicon
-has [measured text, vision and graph operations](macos-acceleration.md) and a
-[three-Mac MoE test](distributed-experts.md). The ds4 Metal check exercises a
-kernel without loading Ergo. CoreML is a build result only.
+Earlier NVIDIA verification included speculative decoding. The current
+pin still needs a fresh NVIDIA run. On Apple silicon we measured [text,
+vision and graph operations](macos-acceleration.md) and [distributed expert
+execution](distributed-experts.md). The ds4 Metal check exercises a kernel
+without loading Ergo. The [Core ML forecast test](../praecise-onnx/README.md)
+ran with ONNX Runtime CPU fallback disabled. Core ML can schedule work
+internally across multiple processors. GPU and Neural Engine placement
+within that provider remain unverified.
 
-The repository's `silicon-coverage` workflow describes cross-platform build
-checks. The Mac results here came from running local checks on physical
-hardware. Reproduce them with [the Mac commands](macos-acceleration.md).
+Reproduce the local [Mac checks](macos-acceleration.md#build-and-validate)
+or use the [NVIDIA commands](../README.md#run-on-nvidia) on a CUDA host.
+See the [workload table](frontier-acceleration.md#pick-an-execution-path)
+for the scope of each measurement.
 
 ## What a machine has
 
@@ -87,7 +92,7 @@ Feature names are the same on `praecise-runtime`, `praecise-diffusion`,
 | Intel | Core Ultra NPU | `openvino` wired | OpenVINO on the NPU (`openvino`) compiled | OpenVINO GenAI |
 | Intel | Gaudi | none | none | vLLM (Gaudi plugin), SGLang, transformers |
 | Intel | Xeon | AVX-512 and AMX options wired | CPU provider | every hosted engine on its CPU path |
-| Apple | M-series GPU | `metal` measured, `ds4-metal` dispatch measured | CoreML (`coreml`) built | none: runtime hosts need Linux |
+| Apple | M-series GPU | `metal` measured, `ds4-metal` dispatch measured | Core ML (`coreml`) forecast fixture passed, processor placement unverified | none: runtime hosts need Linux |
 | Apple | Neural Engine | none | CoreML | none |
 | Qualcomm | Adreno GPU | `opencl` wired; `vulkan` wired | QNN on the GPU (`qnn`) compiled | none |
 | Qualcomm | Hexagon NPU | `hexagon` wired | QNN on HTP (`qnn`) compiled | none |

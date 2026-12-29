@@ -17,6 +17,16 @@ the default. [docs/hardware.md](docs/hardware.md) says what is supported on
 each and how far each claim has been proved;
 [docs/silicon-coverage.md](docs/silicon-coverage.md) is the plan behind it.
 
+## Pick a workload
+
+| Task | Start here |
+|---|---|
+| Text generation, vision, typed decisions, embeddings and speech synthesis | [Runtime features and model checks](praecise-runtime/README.md) |
+| FLUX, Qwen Image, Wan, LTX, Cosmos3, audio and 3D | [Diffusion and video examples](praecise-diffusion/README.md) |
+| Forecasting, transcription, detection and segmentation | [ONNX providers and placement checks](praecise-onnx/README.md) |
+| Split MoE weights or model layers across machines | [Expert workers](praecise-moe/README.md) and [layer placement](docs/distributed-experts.md#layer-parallelism) |
+| Determine whether a model has a converter and graph | [Offline registration checks](docs/frontier-acceleration.md#check-a-model-before-allocating-it) |
+
 ## Run on Apple silicon
 
 Install the Xcode command line tools, Rust, CMake 3.19+ and Ninja. From the repository
@@ -48,6 +58,23 @@ trades latency for capacity. A separate two-Studio layer split ran MiniCPM5
 1B end to end. Sending a token for plain greedy decode doubled median
 throughput on that link, from 18.3 to 36.8 tokens/s. One Mac was faster
 for this small model.
+
+## Run on NVIDIA
+
+On a host with a compatible NVIDIA driver, CUDA toolkit and initialized
+submodules, run the graph checks before loading a model. Use the same
+weights and prompt when comparing with Metal.
+
+```sh
+scripts/check-gpu.sh cuda
+cargo run --locked --release -p simple --features cuda -- \
+  --ctx-size 4096 --n-len 128 -p "List three prime numbers." local "$GGUF"
+```
+
+See [CUDA build targets](docs/hardware.md#nvidia-cuda-llamacpp-backend)
+and the [measurement guide](docs/frontier-acceleration.md) for profiling
+and coverage limits. A CUDA worker can serve compatible requests from
+a Mac through an explicitly configured endpoint.
 
 ## Design
 
@@ -498,9 +525,11 @@ is only as right as its assumptions, and the only test of those is measurement.
 
 ## Consuming Praecise Engine
 
-Depend on the crate you need (today, `llama-cpp-2` / `praecise-runtime`). The
-backend is pulled as a dependency; a host that already builds the same backend
-shares it rather than building it twice.
+Select the crates and features in the [workload table](#pick-a-workload).
+When pulling several crates from this Git repository, pin them to the
+same revision in the consuming project. Refresh its lockfile and inspect
+`cargo tree -d` for duplicate runtimes. Verify the resolved model backend
+and provider on the deployment host before rolling out a new build.
 
 `praecise-runtime` defaults to **no backend at all** (`default = []`), so the
 policy, catalogue and shaping surfaces compile and are testable without pulling
@@ -508,21 +537,18 @@ llama.cpp or a GPU.
 
 ## Testing
 
-```
-gcloud builds submit --config cloudbuild-test.yaml --project <project> .
+From the repository root, run the hardware and backend-independent tests
+locally, then choose the device and model checks for your workload.
+
+```sh
+cargo test --locked -p praecise-hardware --lib
+cargo test --locked -p praecise-runtime --lib
 ```
 
-Runs fmt, clippy and the test suite on the hardware layer and the
-backend-agnostic runtime, plus a compile check of the backend-gated code. It
-validates *correctness* on x86 — not an aarch64 artifact, and nothing about
-CUDA kernels or GB10-specific tuning, which need real hardware.
-
-The `silicon-coverage` workflow covers what can be proved about hardware
-without the hardware, on x86-64 and AArch64 Linux, macOS and Windows: the
-hardware layer and the decisions made from it, every ONNX execution provider
-compiled against ONNX Runtime, and the ggml builds that need no vendor SDK
-(ZenDNN, KleidiAI, Metal) linked into a binary. It proves that a route
-builds, not that a device runs.
+[Hardware support](docs/hardware.md) distinguishes compilation from device
+measurements. The [test inventory](docs/ignored-tests.md) lists additional
+hardware, fixture and checkpoint requirements. For the existing cloud
+test configuration see [cloudbuild-test.yaml](cloudbuild-test.yaml).
 
 ## License
 

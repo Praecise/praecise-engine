@@ -2,8 +2,10 @@
 
 For the December 2026 follow-up see [Mac GPU measurements and CUDA
 portability](macos-acceleration.md) and [expert and layer distribution](distributed-experts.md).
-They include the packed expert kernels, paired greedy generation measurements
-and limits of the current model coverage.
+The [workload guide](frontier-acceleration.md) covers the current model
+registration check, concurrency sweeps, embedding parity, diffusion
+measurements and remaining experiments. Its measurements supersede older
+estimates for the same hardware and workload.
 
 Surveyed August 2026 against llama.cpp, vLLM, SGLang and unsloth, with a
 November 2026 addendum at the end. Every claim

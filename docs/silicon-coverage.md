@@ -13,6 +13,9 @@ Version-specific facts are dated, because they move.
 On 2026-12-29, local M5 Max tests covered [Metal text and vision inference,
 diffusion attention and sparse 3D](macos-acceleration.md). A second M5 Max
 and an M6 also ran [quantized expert workers](distributed-experts.md).
+The [follow-up measurements](frontier-acceleration.md) include decoder
+concurrency, packed embeddings, Wan and FLUX timestep preparation, and a
+Core ML forecast fixture with ONNX Runtime CPU fallback disabled.
 
 ## Principles
 
@@ -73,7 +76,7 @@ and an M6 also ran [quantized expert workers](distributed-experts.md).
 | Diffusion refused the CPU only on NVIDIA, AMD and Apple machines | The refusal covers every accelerator a ggml backend can drive |
 | Training recognised four device families | Every backend's devices are recognised and a run is held to its device; deterministic mode refuses them until audited |
 | `praecise-track` detected NVIDIA and AMD itself | Reads the machine from the hardware layer |
-| No test ran on ARM, macOS or Windows for the hardware paths | `silicon-coverage` workflow: four host platforms, every ONNX provider, and ZenDNN, KleidiAI and Metal linked into a binary. The workflow has not run yet (see the open gaps below) |
+| Hardware coverage varied across platforms | [Local device checks](../scripts/check-gpu.sh) exercise Metal or CUDA. The former cross-platform coverage workflow is absent from the current tree. |
 | No figure for non-NVIDIA systems | `praecise_hardware::silicon`: memory and bandwidth of 17 systems across six vendors, each tagged with its source and whether it ships; `praecise-hw catalogue` |
 | Bandwidth was inferred from a part's name | `praecise-hw measure` measures what the CPU threads of the machine reach |
 | Silicon sold only as a service had no route at all | `praecise-remote`: an opt-in client for OpenAI-compatible inference APIs (Groq, Cerebras, SambaNova or any other), answering in the runtime's types. It exists only in a build that depends on it and sends only to hosts the operator names in `PRAECISE_REMOTE_ALLOW` |
