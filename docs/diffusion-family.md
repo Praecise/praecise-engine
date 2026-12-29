@@ -1,11 +1,15 @@
 # Adding a diffusion family to Praecise Engine
 
-**Status:** the first family is implemented as the `praecise-diffusion`
-crate: FLUX.2 [klein] (rectified-flow transformer, Qwen3 prompt encoder,
-KL autoencoder), text-to-image and reference-image conditioning, bf16 or
-load-time 8-bit weights, on the same ggml build, device and backend as the
-language-model family. On a host with GPU hardware it refuses to run on the
-CPU. It runs in the process: an application claims the model in
+See [diffusion, image editing and video](frontier-acceleration.md#diffusion-image-editing-and-video)
+for current FLUX, Qwen Image, Wan, LTX and Cosmos3 paths, model limits and
+reproducible tests. This document describes the original design.
+
+The first pipeline in `praecise-diffusion`, FLUX.2 Klein, combines a
+rectified-flow transformer, Qwen3 prompt encoder and KL autoencoder. It
+supports text-to-image and reference-image conditioning, bf16 or load-time
+8-bit weights, and the same ggml backend as language models. Automatic device
+selection requires a working GPU backend on hosts with a GPU. Use
+`PRAECISE_DEVICE=cpu` for explicit CPU reference tests. An application claims the model in
 `praecise_host::Engines` with `Flux2Klein::resident_bytes()` before loading
 it, so one model is served by exactly one engine within one GPU memory
 budget. `examples/flux2` generates and reports per-stage timings;

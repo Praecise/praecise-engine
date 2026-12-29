@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Added [Apple silicon and CUDA checks](docs/macos-acceleration.md), a
+  [model registration check and measured decode sweep](docs/frontier-acceleration.md)
+  and [distributed expert and layer tests](docs/distributed-experts.md).
+- Accelerated plain greedy decoding and packed independent decoder embeddings.
+  CPU controls now disable offload and split GGUF admission counts all shards.
+- Added matching Muse Glimmer 1.5 assistant IDs and opt-in strict ONNX provider
+  checks. Reduced forecast input and output copies.
+- Reduced transfers for FLUX.2 and Qwen Image edits, grouped FLUX.3 and Wan
+  timestep features and reduced guidance allocations across video pipelines.
+  Staged LTX-2.5 can encode prompts on the selected accelerator.
+
 ## 0.3.0 - 2026-12-14
 
 ### Added

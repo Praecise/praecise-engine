@@ -34,6 +34,13 @@ Metal runs GGUF text and vision inference and ggml diffusion graphs. The
 measurements, FLUX and LTX commands, a sparse 3D test and a CUDA C++ kernel
 compiled for Apple GPUs. Use `cuda` on an NVIDIA machine for native CUDA.
 
+Use the [model and acceleration guide](docs/frontier-acceleration.md) to
+check model registrations, tune decode under a latency budget and benchmark
+diffusion, video, embeddings and forecasting. On a 36 GB M5 Max, 16 simultaneous
+MiniCPM5 1B continuations reached 2,867 aggregate tokens/s on a fixed prompt.
+A single continuation reached 378 tokens/s in that sweep. For additional
+image and video checks, run `CHECK_VIDEO=1 scripts/check-gpu.sh metal bench`.
+
 For distributed workloads, start with [expert and layer placement](docs/distributed-experts.md).
 The expert controller can split the weights and computation of a MiniCPM5
 MoE layer over authenticated SSH connections. The measured three-Mac run
@@ -474,9 +481,11 @@ is only as right as its assumptions, and the only test of those is measurement.
   detection, promptable and text-prompted segmentation, image encoders,
   time-series forecasting and text embedding. Sessions register the execution
   provider the machine's GPU needs (CUDA and TensorRT, MIGraphX, OpenVINO,
-  QNN, CANN, CoreML, or DirectML and WebGPU on any vendor's GPU) and refuse a
-  model they cannot accelerate rather than running it on the CPU. A neural
-  processor is used when the operator asks for it.
+  QNN, CANN, CoreML, or DirectML and WebGPU on any vendor's GPU).
+  Registration failure for a required provider is an error. To reject
+  graphs that need ONNX Runtime's CPU fallback, set
+  [strict provider options](docs/frontier-acceleration.md#embeddings-time-series-speech-and-decisions)
+  before creating a session. Providers may schedule work on the CPU internally.
 - `praecise-moe` — expert-parallel mixture-of-experts execution: expert FFNs
   and gating from safetensors blobs, GGUF block-quantized expert weights, a
   memory and disk residency cache, and the combine step, on the CPU

@@ -4,6 +4,8 @@ Use Metal for local model inference and wgpu for the independent expert
 workers. Choose native CUDA for NVIDIA systems. [The distributed guide](distributed-experts.md)
 covers the two-host decoder and the three-Mac expert test. The [CUDA source
 experiment](#cuda-source-experiment) demonstrates a smaller port to Apple GPUs.
+The [model and acceleration guide](frontier-acceleration.md) adds the
+concurrency sweep, engine-level measurements and diffusion and video tests.
 
 ## Measured on 29 December 2026
 
@@ -80,9 +82,9 @@ The table separates tested paths from proposed model checks. Revisions identify 
 | Target | First run and acceptance test |
 |---|---|
 | [MiniCPM5 1B](https://huggingface.co/openbmb/MiniCPM5-1B-GGUF) and [15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) | 1B text and the two-host decoder passed. The first routed layer of the 15B model (b88a7997e986) passed independently. Next run the complete 15B MoE at 4K context. Verify gated attention and routing before experimenting with prefetch. The fork has the minicpm5 pre-tokenizer and minicpm5_moe graph. |
-| [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) | Revision 916bf4e6737f. Start with Q4_K and the matching 1.5 projector. Check text first, then image grounding. Compare the exact matching DFlash-2 assistant only after establishing peak memory and baseline speed. The older 30B drafter catalogue entry does not establish 1.5 compatibility. |
+| [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) | Revision 916bf4e6737f. Start with Q4_K and the matching 1.5 projector. Check text first, then image grounding. Compare the exact matching DFlash-2 assistant only after establishing peak memory and baseline speed. The catalogue has separate 1.5 pairs for base, INT4 and NVFP4 target IDs. Assistant performance remains unmeasured. |
 | [Qwen4 35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Revision c93e56b88723. The fork converts Qwen4 to qwen4exp. Check that the GGUF includes the per-layer n-gram embedding tables and that the tokenizer and projector match. [Qwen4's extra embedding parameters](https://huggingface.co/blog/qwen4) make a simple 35B × 4-bit estimate too small. Start with one short sequence, monitor page faults, then test MTP. |
-| [Ministral 3 3B](https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512) and [Mistral 5 Nano / Flash](https://docs.mistral.ai/resources/release-notes/2026-12-17-mistral-5-nano-and-flash-public-preview/) | The small vision control passed. Plan whole-model placement elsewhere for Nano and Flash. Even ideal 4-bit packing of 95B or 422B weights is 47.5 or 211 GB before overhead. The pinned Mistral 3/4 loaders do not establish Mistral 5 support. Verify the serving backend and revision first. |
+| [Ministral 3 3B](https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512) and [Mistral 5 Nano / Flash](https://docs.mistral.ai/resources/release-notes/2026-12-17-mistral-5-nano-and-flash-public-preview/) | The small vision control passed. Plan whole-model placement elsewhere for Nano and Flash. Even ideal 4-bit packing of 95B or 422B weights is 47.5 or 211 GB before overhead. The pinned fork includes a dedicated nemochonk converter and graph. Both preview checkpoints still require real inference tests. |
 | [FLUX.3 Image Klein](https://huggingface.co/black-forest-labs/flux-3-image-klein) | Revision 3b767ff9b526 requires model access. Budget the separate Qwen3-VL-4B encoder, 5.6B transformer and VAE. Start with one 512² image at Q8_0. Compare with BF16 at a fixed seed. A packed checkpoint may widen to the requested load precision. Then test one reference edit. |
 | [LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) | Revision 69ecadd49325 requires model access. Use the distilled transformer, one compatible quantized variant, matching connectors, audio/video decoders and Gemma 4 file with tokenizer. Start with 17 frames at 512×320 and no upscaling. The full BF16 pipeline exceeds this budget. Staging reduces overlap but cannot guarantee the renderer fits. |
 | TRELLIS.2 | Check sparse convolution against the CPU fixture before loading weights. Track voxel count, peak allocation, mesh topology and texture quality. GPU graph support covers only part of mesh production. |
@@ -119,11 +121,13 @@ cargo run --locked --release -p flux3-image --features metal -- \
   --model "$KLEIN" --precision q8_0 --width 512 --height 512 --runs 3 \
   --prompt "A red canoe reflected in a mountain lake" --out lake.ppm
 cargo run --locked --release -p ltx2 --features metal -- \
-  --checkpoint "$LTX25" --distilled --staged --precision q8_0 --frames 17 \
+  --checkpoint "$LTX25" --distilled --staged --gpu-prompt --precision q8_0 --frames 17 \
   --width 512 --height 320 --prompt "A canoe glides across the lake" --out lake.mp4
 ```
 
-Staged LTX releases encoder weights after creating prompt features and before
+For embedded Gemma 4, `--gpu-prompt` uses the selected backend during staged
+prompt encoding. Omit it for CPU prompt encoding. Staged LTX releases
+encoder weights after creating prompt features and before
 loading the renderer. It trades reload time for a lower peak. Resident mode still
 suits repeated generations on larger machines. The example avoids making a second
 FP64 copy of all pixels for statistics. At 768×512×121 that saves 1,141,899,264
