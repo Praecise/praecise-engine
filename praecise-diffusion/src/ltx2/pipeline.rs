@@ -199,28 +199,28 @@ fn std(v: &[f32]) -> f64 {
 /// Velocity predictions of the guidance passes of one stream, combined into
 /// the guided velocity, all on denoised estimates.
 fn guide(latent: &[f32], sigma: f32, g: Guidance, cond: &[f32], uncond: Option<&[f32]>, stg: Option<&[f32]>, iso: Option<&[f32]>) -> Vec<f32> {
-    let x0 = |v: &[f32]| -> Vec<f32> { latent.iter().zip(v).map(|(x, v)| x - v * sigma).collect() };
-    let cond = x0(cond);
-    let (unc, pert, isol) = (uncond.map(x0), stg.map(x0), iso.map(x0));
-    let mut out = cond.clone();
-    for (k, o) in out.iter_mut().enumerate() {
-        if let Some(other) = &unc {
-            *o += (g.scale - 1.0) * (cond[k] - other[k]);
-        }
-        if let Some(other) = &pert {
-            *o += g.stg * (cond[k] - other[k]);
-        }
-        if let Some(other) = &isol {
-            *o += (g.modality - 1.0) * (cond[k] - other[k]);
+    // Each branch contributes one element at a time. Avoid a full x0
+    // allocation per branch and turn the output buffer into velocity in place.
+    let mut out: Vec<f32> = latent.iter().zip(cond).map(|(x, v)| x - v * sigma).collect();
+    let reference = (g.rescale > 0.0).then(|| std(&out));
+    for (branch, scale) in [(uncond, g.scale - 1.0), (stg, g.stg), (iso, g.modality - 1.0)] {
+        if let Some(other) = branch {
+            assert_eq!(other.len(), out.len());
+            for (((o, &x), &c), &v) in out.iter_mut().zip(latent).zip(cond).zip(other) {
+                *o += scale * ((x - c * sigma) - (x - v * sigma));
+            }
         }
     }
-    if g.rescale > 0.0 {
-        let ratio = (std(&cond) / std(&out)) as f32;
+    if let Some(spread) = reference {
+        let ratio = (spread / std(&out)) as f32;
         for o in &mut out {
             *o = g.rescale * (*o * ratio) + (1.0 - g.rescale) * *o;
         }
     }
-    latent.iter().zip(&out).map(|(x, g)| (x - g) / sigma).collect()
+    for (o, &x) in out.iter_mut().zip(latent) {
+        *o = (x - *o) / sigma;
+    }
+    out
 }
 
 /// Prompt features of one prompt for both streams.
@@ -382,17 +382,29 @@ impl Ltx2Pipeline {
     /// # Errors
     /// As for [Self::load_dir] and [Self::generate].
     pub fn generate_staged(roots: &[PathBuf], text: Option<&Path>, opts: LoadOptions, req: &Ltx2Request) -> Result<Ltx2Output> {
+        Self::generate_staged_with_gemma4(roots, text, opts, req, Device::Cpu)
+    }
+
+    /// As [`Self::generate_staged`], choosing where to run the embedded
+    /// Gemma 4 prompt encoder. [`Device::Auto`] allows GPU prefill when the
+    /// encoder fits independently. Gemma 3 still uses `opts`.
+    ///
+    /// # Errors
+    /// As for [`Self::generate_staged`], including device allocation failure.
+    pub fn generate_staged_with_gemma4(
+        roots: &[PathBuf], text: Option<&Path>, opts: LoadOptions, req: &Ltx2Request, encoder: Device,
+    ) -> Result<Ltx2Output> {
         let files = Self::checkpoint_files(roots)?;
         let text = text.map(CheckpointFiles::new);
         let mut elapsed = 0;
-        let pipeline = Self::load_with(&files, text.as_ref(), opts, Some((req, &mut elapsed)))?;
+        let pipeline = Self::load_with(&files, text.as_ref(), opts, Some((req, &mut elapsed, encoder)))?;
         tracing::info!(device = pipeline.device(), weights = pipeline.resident_bytes(), "staged LTX renderer loaded");
         let mut out = pipeline.generate(req)?;
         out.video.timings.encode_ms += elapsed;
         Ok(out)
     }
 
-    fn load_with(files: &[PathBuf], text: Option<&CheckpointFiles>, opts: LoadOptions, stage: Option<(&Ltx2Request, &mut u64)>) -> Result<Self> {
+    fn load_with(files: &[PathBuf], text: Option<&CheckpointFiles>, opts: LoadOptions, stage: Option<(&Ltx2Request, &mut u64, Device)>) -> Result<Self> {
         let mut checkpoint = Vec::new();
         let mut upsampler = None;
         let mut gemma4 = None;
@@ -403,8 +415,10 @@ impl Ltx2Pipeline {
                     return Err(Error::Weights("more than one prompt encoder file".into()));
                 }
                 let tok = embedded_tokenizer(&st)?;
-                let host = LoadOptions { device: Some(Device::Cpu), ..opts };
-                gemma4 = Some((tok, Gemma4Encoder::load(&st, host)?));
+                let device = stage.as_ref().map_or(Device::Cpu, |s| s.2);
+                let encoder = Gemma4Encoder::load(&st, LoadOptions { device: Some(device), ..opts })?;
+                tracing::info!(on_host = encoder.on_host(), weights = encoder.bytes(), "Gemma 4 prompt encoder loaded");
+                gemma4 = Some((tok, encoder));
                 // Its text projection belongs to the connectors.
                 checkpoint.push(f.clone());
             } else if Ltx2LatentUpsampler::recognises(&st) {
@@ -433,7 +447,7 @@ impl Ltx2Pipeline {
             };
             (tokenizer, TextEncoder::Gemma3(Gemma3Encoder::load(text, "text_encoder", opts)?))
         };
-        let text = if let Some((req, elapsed)) = stage {
+        let text = if let Some((req, elapsed, _)) = stage {
             let start = Instant::now();
             let max_len = req.max_sequence_length;
             let bos = text.leading_token();
@@ -867,6 +881,38 @@ mod tests {
         let out = guide(&lat, 0.7, g, &v, None, None, None);
         for (a, b) in out.iter().zip(v) {
             assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn in_place_guidance_matches_all_branch_combinations() {
+        let latent = [1.2, -0.25, 0.15, 0.0, 7.0];
+        let cond = [0.2, 0.1, -3.1, 0.2, -0.25];
+        let other = [[-0.1, 0.78, 3.25, -0.34, 0.0], [1.25, 2.25, -1.5, 0.3, 0.7], [0.0, 0.3, 2.1, 0.1, -0.5]];
+        for mask in 0..8 {
+            let [u, st, iso] = [0, 1, 2].map(|i| (mask & (1 << i) != 0).then_some(other[i].as_slice()));
+            for rescale in [0.0, 0.7] {
+                let g = Guidance { rescale, ..Guidance::VIDEO };
+                let sigma = 0.45;
+                let x0 = |v: &[f32]| -> Vec<f32> { latent.iter().zip(v).map(|(x, v)| x - v * sigma).collect() };
+                let c = x0(&cond);
+                let mut expected = c.clone();
+                for (branch, weight) in [(u, g.scale - 1.0), (st, g.stg), (iso, g.modality - 1.0)] {
+                    if let Some(values) = branch {
+                        for (i, v) in x0(values).iter().enumerate() {
+                            expected[i] += weight * (c[i] - v);
+                        }
+                    }
+                }
+                if rescale > 0.0 {
+                    let ratio = (std(&c) / std(&expected)) as f32;
+                    for v in &mut expected {
+                        *v = rescale * (*v * ratio) + (1.0 - rescale) * *v;
+                    }
+                }
+                let expected: Vec<_> = latent.iter().zip(expected).map(|(x, v)| (x - v) / sigma).collect();
+                assert_eq!(guide(&latent, sigma, g, &cond, u, st, iso), expected);
+            }
         }
     }
 

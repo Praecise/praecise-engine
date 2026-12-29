@@ -23,4 +23,9 @@ if [ "${2:-}" = bench ]; then
         graph_test ggml::backend_tests::bench_linear --ignored
     done
     graph_test ggml::backend_tests::bench_attention --ignored
+    graph_test flux3::time_tests::bench_stream_times --ignored
+    if [ "${CHECK_VIDEO:-0}" = 1 ]; then
+        graph_test wan_dit::bench::bench_patch_times --ignored
+        graph_test wan_dit::bench::bench_wan_dit_step --ignored
+    fi
 fi

@@ -181,12 +181,12 @@ impl Wan22 {
     /// Final normalised latents `[z][T][H][W]` from `latents` (starting
     /// noise), the transformer evaluations run, and encode/denoise times.
     pub(crate) fn sample(&self, req: &VideoRequest, latents: Vec<f32>, t0: Instant) -> Result<(Vec<f32>, u32, u64, u64)> {
-        self.sample_traced(req, latents, t0, &mut Vec::new())
+        self.sample_traced(req, latents, t0, None)
     }
 
     /// [`Self::sample`], also keeping the guided velocity and the latents
     /// after every step in `trace`.
-    pub(crate) fn sample_traced(&self, req: &VideoRequest, mut latents: Vec<f32>, t0: Instant, trace: &mut Vec<Vec<f32>>) -> Result<(Vec<f32>, u32, u64, u64)> {
+    pub(crate) fn sample_traced(&self, req: &VideoRequest, mut latents: Vec<f32>, t0: Instant, trace: Option<&mut Vec<Vec<f32>>>) -> Result<(Vec<f32>, u32, u64, u64)> {
         Cosmos3::check(req)?;
         let shape = grid(req);
         let (lt, lh, lw) = shape;
@@ -225,32 +225,26 @@ impl Wan22 {
     /// latent frame's time position for the rotary embedding. Guidance runs
     /// when two contexts are given. Returns the transformer evaluations.
     #[allow(clippy::too_many_arguments)]
-    fn denoise(&self, contexts: &[Vec<f32>], latents: &mut Vec<f32>, (lt, lh, lw): (usize, usize, usize), positions: &[usize], held: usize, steps: u32, guidance: f32, trace: &mut Vec<Vec<f32>>) -> Result<u32> {
+    fn denoise(&self, contexts: &[Vec<f32>], latents: &mut Vec<f32>, (lt, lh, lw): (usize, usize, usize), positions: &[usize], held: usize, steps: u32, guidance: f32, mut trace: Option<&mut Vec<Vec<f32>>>) -> Result<u32> {
         let (rows, cols) = (lh / 2, lw / 2);
         let n = lt * rows * cols;
         let time_tokens = if held > 0 { n } else { 1 };
         let (cos, sin) = self.cfg.rotary_tables_at(positions, rows, cols);
-        let mut passes = Vec::with_capacity(contexts.len());
-        for ctx in contexts {
-            let mut g = Graph::new(&self.backend)?;
-            let io = wan_dit::build(&mut g, &self.cfg, &self.tf, &self.pe, lt as i64, n as i64, TEXT_TOKENS as i64, time_tokens as i64, self.exact);
-            g.finish(&[io.out])?;
-            passes.push((g, io, ctx));
-        }
+        // Both contexts are padded to TEXT_TOKENS. They differ only in
+        // values, so sequential guidance passes can share one allocation.
+        let mut g = Graph::new(&self.backend)?;
+        let io = wan_dit::build(&mut g, &self.cfg, &self.tf, &self.pe, lt as i64, n as i64, TEXT_TOKENS as i64, time_tokens as i64, self.exact);
+        g.finish(&[io.out])?;
         let (sigmas, timesteps) = flow_sigmas_schedule(steps as usize, self.sched.flow_shift, self.sched.num_train_timesteps);
         let mut sampler = UniPc::new(sigmas);
         let mut evaluations = 0u32;
         let clean = held * rows * cols;
         for &t in &timesteps {
             let t = t as f32;
-            let time: Vec<f32> = if held > 0 {
-                (0..n).flat_map(|i| wan_dit::time_features(if i < clean { 0.0 } else { t })).collect()
-            } else {
-                wan_dit::time_features(t)
-            };
+            let time = wan_dit::patch_times(time_tokens, clean, t);
             let patches = wan_dit::patchify(&self.cfg, latents, lt, lh, lw);
-            let mut preds = Vec::with_capacity(passes.len());
-            for (g, io, ctx) in &passes {
+            let mut preds = Vec::with_capacity(contexts.len());
+            for ctx in contexts {
                 g.set_f32(io.patches, &patches);
                 g.set_f32(io.time, &time);
                 g.set_f32(io.context, ctx);
@@ -260,15 +254,13 @@ impl Wan22 {
                 evaluations += 1;
                 preds.push(wan_dit::unpatchify(&self.cfg, &g.read_f32(io.out), lt, lh, lw));
             }
-            let mut v: Vec<f32> = if preds.len() == 2 {
-                preds[1].iter().zip(&preds[0]).map(|(u, c)| u + guidance * (c - u)).collect()
-            } else {
-                preds.pop().expect("one pass")
-            };
+            let mut v = crate::video::combine_predictions(preds, guidance);
             zero_frames(&mut v, held, lt, lh * lw);
             *latents = sampler.step(&v, latents)?;
-            trace.push(v);
-            trace.push(latents.clone());
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.push(v);
+                trace.push(latents.clone());
+            }
         }
         Ok(evaluations)
     }
@@ -316,7 +308,7 @@ impl WorldModel for Wan22 {
             place_frame(&mut latents, &f.data, i, lt, plane);
         }
         let positions: Vec<usize> = (0..lt).collect();
-        let evaluations = self.denoise(ctx, &mut latents, (lt, lh, lw), &positions, held, req.steps, req.guidance_scale, &mut Vec::new())?;
+        let evaluations = self.denoise(ctx, &mut latents, (lt, lh, lw), &positions, held, req.steps, req.guidance_scale, None)?;
         let out = (0..z).flat_map(|c| latents[(c * lt + held) * plane..(c + 1) * lt * plane].iter().copied()).collect();
         Ok((out, evaluations))
     }

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::Parser;
-use praecise_diffusion::{LoadOptions, Ltx2Pipeline, Ltx2Request, Precision};
+use praecise_diffusion::{Device, LoadOptions, Ltx2Pipeline, Ltx2Request, Precision};
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -28,6 +28,9 @@ struct Args {
     /// Release the prompt encoder before loading the renderer.
     #[arg(long)]
     staged: bool,
+    /// Use the selected accelerator for a staged LTX-2.5 Gemma 4 prompt encoder.
+    #[arg(long, requires = "staged")]
+    gpu_prompt: bool,
     /// What to show.
     #[arg(long)]
     prompt: String,
@@ -94,7 +97,8 @@ fn main() -> anyhow::Result<()> {
     };
     let t = Instant::now();
     let out = if a.staged {
-        Ltx2Pipeline::generate_staged(&a.checkpoint, a.text.as_deref(), opts, &req)?
+        let encoder = if a.gpu_prompt { Device::from_env()? } else { Device::Cpu };
+        Ltx2Pipeline::generate_staged_with_gemma4(&a.checkpoint, a.text.as_deref(), opts, &req, encoder)?
     } else {
         let p = match &a.text {
             Some(text) => Ltx2Pipeline::load_dir(&a.checkpoint, text, opts)?,

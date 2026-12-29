@@ -260,6 +260,22 @@ pub fn time_features(t: f32) -> Vec<f32> {
     out
 }
 
+/// A conditioning prefix is clean (time zero). All other patches share
+/// the current timestep. Evaluate each sinusoidal embedding at most once.
+pub(crate) fn patch_times(tokens: usize, clean: usize, t: f32) -> Vec<f32> {
+    assert!(clean <= tokens);
+    let mut out = Vec::with_capacity(tokens * FREQ_DIM);
+    for (count, time) in [(clean, 0.0), (tokens - clean, t)] {
+        if count > 0 {
+            let features = time_features(time);
+            for _ in 0..count {
+                out.extend_from_slice(&features);
+            }
+        }
+    }
+    out
+}
+
 /// Cut a latent `[channel][frame][row][col]` into patch tokens.
 #[must_use]
 pub fn patchify(cfg: &WanDitConfig, latent: &[f32], frames: usize, h: usize, w: usize) -> Vec<f32> {
@@ -514,10 +530,38 @@ mod bench {
     use super::*;
     use crate::ggml::Backend;
 
+    #[test]
+    fn clean_prefix_and_noisy_patches_match_per_token_embeddings() {
+        for clean in [0, 1, 4, 17] {
+            let reference: Vec<_> = (0..17).flat_map(|i| time_features(if i < clean { 0.0 } else { 537.25 })).collect();
+            assert_eq!(patch_times(17, clean, 537.25), reference);
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU conditioning preparation only"]
+    fn bench_patch_times() {
+        let n = 21 * 15 * 26;
+        let clean = 15 * 26;
+        let per_patch = || (0..n).flat_map(|i| time_features(if i < clean { 0.0 } else { 537.25 })).collect::<Vec<_>>();
+        let grouped = || patch_times(n, clean, 537.25);
+        assert_eq!(per_patch(), grouped());
+        let measure = |f: &dyn Fn() -> Vec<f32>| {
+            let mut samples = [0; 9];
+            for v in &mut samples {
+                let t = std::time::Instant::now();
+                std::hint::black_box(f());
+                *v = t.elapsed().as_micros();
+            }
+            samples.sort_unstable();
+            samples[4]
+        };
+        eprintln!("Wan time features, {n} patches, median us: per patch {}, grouped {}", measure(&per_patch), measure(&grouped));
+    }
+
     /// One transformer evaluation at the released 5B model's widths with
     /// random weights: 390 tokens is one 832x480 frame. Layers default to
-    /// 2 (`PRAECISE_BENCH_LAYERS`); the per-step figure scales to 30 layers
-    /// and two evaluations (guidance). Run on the machine being measured.
+    /// 2 (`PRAECISE_BENCH_LAYERS`). Includes input writes for each pass.
     #[test]
     #[ignore = "a timing, run on the hardware being measured"]
     fn bench_wan_dit_step() {
@@ -566,25 +610,35 @@ mod bench {
         let io = build(&mut g, &cfg, &w, &pe, frames as i64, n as i64, text as i64, 1, false);
         g.finish(&[io.out]).unwrap();
         let (cos, sin) = cfg.rotary_tables(frames, rows, cols);
-        g.set_f32(io.patches, &rnd(cfg.patch_in() as usize * n, 2.0));
-        g.set_f32(io.time, &time_features(500.0));
-        g.set_f32(io.context, &rnd(cfg.text_dim as usize * text, 0.2));
-        g.set_f32(io.cos, &cos);
-        g.set_f32(io.sin, &sin);
-        g.compute().unwrap();
-        let runs = 2;
+        let patches = rnd(cfg.patch_in() as usize * n, 2.0);
+        let context = rnd(cfg.text_dim as usize * text, 0.2);
+        let other = rnd(cfg.text_dim as usize * text, 0.2);
+        let time = time_features(500.0);
+        let run = |prompt: &[f32]| {
+            g.set_f32(io.patches, &patches);
+            g.set_f32(io.time, &time);
+            g.set_f32(io.context, prompt);
+            g.set_f32(io.cos, &cos);
+            g.set_f32(io.sin, &sin);
+            g.compute().unwrap();
+        };
+        run(&context);
+        let first = g.read_f32(io.out);
+        run(&other);
+        assert_ne!(first, g.read_f32(io.out));
+        let runs = 5;
         let t = std::time::Instant::now();
         for _ in 0..runs {
-            g.compute().unwrap();
+            run(&context);
         }
         let s = t.elapsed().as_secs_f64() / f64::from(runs);
         let per_layer = s / layers as f64;
         let out = g.read_f32(io.out);
         assert!(out.iter().all(|v| v.is_finite()));
+        assert!(first.iter().zip(&out).all(|(a, b)| (a - b).abs() <= 1e-4 * (1.0 + a.abs())));
         eprintln!(
-            "wan dit {layers} layers, {n} tokens, {} x{threads}: {s:.2} s per evaluation, {per_layer:.3} s per layer, ~{:.1} s per guided 30-layer step",
-            backend.name(),
-            2.0 * 30.0 * per_layer
+            "wan dit {layers} layers, {n} tokens, {} x{threads}: {s:.5} s per evaluation, {per_layer:.5} s per layer, {} graph bytes",
+            backend.name(), g.compute_bytes()
         );
     }
 }

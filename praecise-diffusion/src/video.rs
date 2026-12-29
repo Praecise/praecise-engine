@@ -476,11 +476,7 @@ impl Cosmos3 {
                 evaluations += 1;
                 preds.push(self.velocity(&g.read_f32(io.out.expect("a noisy video token")), cond_frames, shape));
             }
-            let v = if use_cfg {
-                preds[1].iter().zip(&preds[0]).map(|(u, c)| u + guidance * (c - u)).collect()
-            } else {
-                preds.pop().expect("one pass")
-            };
+            let v = combine_predictions(preds, guidance);
             latents = sampler.step(&v, &latents)?;
         }
         Ok((latents, evaluations))
@@ -571,6 +567,36 @@ impl Cosmos3 {
             timings: Timings { encode_ms, denoise_ms, decode_ms },
         })
     }
+}
+
+/// Both branches are consumed by this step. Reuse the negative branch's
+/// buffer for the guided velocity and preserve the original operation order.
+pub(crate) fn guide_in_place(mut uncond: Vec<f32>, cond: &[f32], scale: f32) -> Vec<f32> {
+    assert_eq!(uncond.len(), cond.len());
+    for (u, &c) in uncond.iter_mut().zip(cond) {
+        *u += scale * (c - *u);
+    }
+    uncond
+}
+
+pub(crate) fn combine_predictions(mut preds: Vec<Vec<f32>>, scale: f32) -> Vec<f32> {
+    let last = preds.pop().expect("at least one prediction");
+    match preds.as_slice() {
+        [] => last,
+        [cond] => guide_in_place(last, cond, scale),
+        _ => unreachable!("one or two guidance branches"),
+    }
+}
+
+#[test]
+fn guided_velocity_reuses_the_last_pass() {
+    let c = vec![-1.25, 2.0, 0.0];
+    assert_eq!(combine_predictions(vec![c.clone()], 1.0), c);
+    let u = vec![0.25, 1.0, -0.5];
+    let storage = u.as_ptr();
+    let result = combine_predictions(vec![c, u], 3.0);
+    assert_eq!(storage, result.as_ptr());
+    assert_eq!(result, [-4.25, 4.0, 1.0]);
 }
 
 mod action;

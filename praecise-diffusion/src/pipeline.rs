@@ -457,46 +457,46 @@ impl Flux2Klein {
         let freq_factors = flux2::rope_freq_factors(&self.dit_cfg);
         let sig = schedule::sigmas(req.steps as usize, n_img);
         debug_assert_eq!(noise.len(), n_img * ch);
-        let mut x = noise;
-        let mut tokens = Vec::with_capacity(n_all * ch);
+        let mut tokens = noise;
+        tokens.extend_from_slice(&reference_tokens);
+        drop(reference_tokens);
+        let mut v = vec![0.0; n_img * ch];
+        let mut vu = if use_cfg { vec![0.0; n_img * ch] } else { Vec::new() };
         let mut evaluations = 0u32;
         // The allocator reuses an input's memory once the graph has consumed
         // it, so every input is written before every evaluation.
-        let evaluate = |tokens: &[f32], feat: &[f32], txt: &[f32]| -> Result<Vec<f32>> {
+        let evaluate = |tokens: &[f32], feat: &[f32], txt: &[f32], out: &mut [f32]| -> Result<()> {
             g.set_i32(io.pos, &pos);
             g.set_f32(io.freq_factors, &freq_factors);
             g.set_f32(io.t_feat, feat);
             g.set_f32(io.img, tokens);
             g.set_f32(io.txt, txt);
             g.compute()?;
-            let mut v = g.read_f32(io.out);
-            v.truncate(n_img * ch);
-            Ok(v)
+            g.read_f32_prefix(io.out, out);
+            Ok(())
         };
         for i in 0..req.steps as usize {
             let feat = flux2::timestep_features(sig[i] * 1000.0, self.dit_cfg.timestep_guidance_channels as usize);
-            tokens.clear();
-            tokens.extend_from_slice(&x);
-            tokens.extend_from_slice(&reference_tokens);
-            let mut v = evaluate(&tokens, &feat, &cond)?;
+            evaluate(&tokens, &feat, &cond, &mut v)?;
             evaluations += 1;
             if let Some(u) = &uncond {
-                let vu = evaluate(&tokens, &feat, u)?;
+                evaluate(&tokens, &feat, u, &mut vu)?;
                 evaluations += 1;
-                for (a, b) in v.iter_mut().zip(vu) {
+                for (a, &b) in v.iter_mut().zip(&vu) {
                     *a = b + req.guidance_scale * (*a - b);
                 }
             }
             let dt = sig[i + 1] - sig[i];
-            for (xi, vi) in x.iter_mut().zip(&v) {
+            for (xi, vi) in tokens.iter_mut().zip(&v) {
                 *xi += dt * vi;
             }
         }
+        let x = &tokens[..n_img * ch];
         drop(g);
         let denoise_ms = t1.elapsed().as_millis() as u64;
 
         let t2 = Instant::now();
-        let rgb = self.ae.decode(&self.backend, &x, gh, gw)?;
+        let rgb = self.ae.decode(&self.backend, x, gh, gw)?;
         let decode_ms = t2.elapsed().as_millis() as u64;
 
         Ok(Image {

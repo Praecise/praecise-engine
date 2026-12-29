@@ -90,7 +90,7 @@ fn wan_pipeline_parity() {
             seed: 0,
         };
         let mut trace = Vec::new();
-        let (lat, evals, _, _) = wan.sample_traced(&req, bin(&format!("{name}_noise")), Instant::now(), &mut trace).unwrap();
+        let (lat, evals, _, _) = wan.sample_traced(&req, bin(&format!("{name}_noise")), Instant::now(), Some(&mut trace)).unwrap();
         // Per step, only text-to-video compares exactly: with a first frame the
         // reference keeps noise in frame 0 of its sampler state and swaps the
         // condition in at the end, where the native sampler holds it fixed.

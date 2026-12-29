@@ -357,6 +357,9 @@ mod backend_tests {
         g.compute().unwrap();
         let got = g.read_f32(y);
         assert_eq!(got.len(), c * (t + pad));
+        let mut prefix = vec![0.0; c * 71];
+        g.read_f32_prefix(y, &mut prefix);
+        assert_eq!(prefix, got[..c * 71]);
         for col in 0..t + pad {
             for ch in 0..c {
                 let want = if (1..=t).contains(&col) { xd[(col - 1) * c + ch] } else { 0.0 };
@@ -968,6 +971,18 @@ impl Graph {
             return Err(Error::Backend(format!("graph compute on {} failed with status {status}", self.backend_name)));
         }
         Ok(())
+    }
+
+    /// Copy only generated tokens. Reference tokens follow them in the
+    /// output of image editors and never participate in the host update.
+    pub(crate) fn read_f32_prefix(&self, t: Tn, out: &mut [f32]) {
+        let bytes = std::mem::size_of_val(out);
+        assert_eq!(unsafe { (*t.0).type_ }, sys::GGML_TYPE_F32);
+        assert!(unsafe { sys::ggml_is_contiguous(t.0) });
+        assert!(bytes <= unsafe { sys::ggml_nbytes(t.0) });
+        if bytes > 0 {
+            unsafe { sys::ggml_backend_tensor_get(t.0, out.as_mut_ptr().cast(), 0, bytes) };
+        }
     }
 
     /// Read an f32 tensor back to the host.

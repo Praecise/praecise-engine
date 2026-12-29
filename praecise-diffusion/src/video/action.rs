@@ -447,15 +447,8 @@ impl Cosmos3 {
                     apreds.push(v);
                 }
             }
-            let guide = |mut preds: Vec<Vec<f32>>| -> Vec<f32> {
-                if use_cfg {
-                    preds[1].iter().zip(&preds[0]).map(|(u, c)| u + req.guidance_scale * (c - u)).collect()
-                } else {
-                    preds.pop().expect("one pass")
-                }
-            };
-            let zeros = vec![0f32; latents.len()];
-            let v = if vpreds.is_empty() { zeros } else { guide(vpreds) };
+            let guide = |preds| super::combine_predictions(preds, req.guidance_scale);
+            let v = if vpreds.is_empty() { vec![0f32; latents.len()] } else { guide(vpreds) };
             latents = video_sampler.step(&v, &latents)?;
             if !apreds.is_empty() {
                 actions = action_sampler.step(&guide(apreds), &actions)?;

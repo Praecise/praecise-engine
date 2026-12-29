@@ -189,6 +189,20 @@ pub struct QwenImageEdit {
     pub latent_area: f64,
 }
 
+// Renormalise each patch to the norm it had before guidance. Keep the
+// reduction order of the scalar reference and reuse its conditional row.
+fn guide_patch(row: &mut [f32], negative: &[f32], scale: f32) {
+    let norm = |a: &[f32]| a.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let before = norm(row);
+    for (c, &u) in row.iter_mut().zip(negative) {
+        *c = u + scale * (*c - u);
+    }
+    let k = before / norm(row);
+    for c in row {
+        *c *= k;
+    }
+}
+
 impl QwenImageEdit {
     /// Load a checkpoint in the diffusers layout (`transformer/`, `vae/`,
     /// `text_encoder/`, `processor/tokenizer.json`, `scheduler/`).
@@ -307,24 +321,20 @@ impl QwenImageEdit {
         let width = z * 4;
         let sigmas = self.sched.sigmas(req.steps as usize, target);
         let mut x = pack(noise, z, lh, lw);
+        x.extend_from_slice(&ref_tokens);
+        drop(ref_tokens);
         let mut evaluations = 0;
         for i in 0..req.steps as usize {
-            let mut input = x.clone();
-            input.extend_from_slice(&ref_tokens);
-            let mut v = self.tf.forward(&input, &cond, &grids, sigmas[i])?;
-            v.truncate(target * width);
+            let mut v = self.tf.run_transformer(&x, &cond, &grids, sigmas[i], true)?;
+            if v.len() != target * width {
+                return Err(Error::Config("image transformer output width differs from packed latent".into()));
+            }
             evaluations += 1;
             if guided {
-                let mut n = self.tf.forward(&input, &uncond, &grids, sigmas[i])?;
-                n.truncate(target * width);
+                let n = self.tf.run_transformer(&x, &uncond, &grids, sigmas[i], true)?;
                 evaluations += 1;
                 for (vc, nc) in v.chunks_exact_mut(width).zip(n.chunks_exact(width)) {
-                    let comb: Vec<f32> = vc.iter().zip(nc).map(|(c, u)| u + req.guidance_scale * (c - u)).collect();
-                    let norm = |a: &[f32]| a.iter().map(|x| x * x).sum::<f32>().sqrt();
-                    let k = norm(vc) / norm(&comb);
-                    for (o, c) in vc.iter_mut().zip(&comb) {
-                        *o = c * k;
-                    }
+                    guide_patch(vc, nc, req.guidance_scale);
                 }
             }
             let dt = sigmas[i + 1] - sigmas[i];
@@ -332,6 +342,7 @@ impl QwenImageEdit {
                 *a += dt * b;
             }
         }
+        x.truncate(target * width);
         let denoise_ms = t1.elapsed().as_millis() as u64;
 
         let t2 = Instant::now();
@@ -388,6 +399,21 @@ mod tests {
         let v = s.sigmas(4, 4096);
         assert_eq!(v.len(), 5);
         assert!((v[0] - 1.0).abs() < 1e-6 && (v[3] - 0.02).abs() < 1e-6 && v[4] == 0.0, "{v:?}");
+    }
+
+    #[test]
+    fn in_place_guidance_matches_allocating_reference() {
+        let norm = |a: &[f32]| a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let cond: Vec<f32> = (0..64).map(|i| (i as f32 * 0.1).cos()).collect();
+        let negative: Vec<f32> = cond.iter().rev().copied().collect();
+        for scale in [1.0, 2.5, 4.0, 7.5] {
+            let mut actual = cond.clone();
+            guide_patch(&mut actual, &negative, scale);
+            let mixed: Vec<_> = cond.iter().zip(&negative).map(|(c, u)| u + scale * (c - u)).collect();
+            let k = norm(&cond) / norm(&mixed);
+            let expected: Vec<_> = mixed.iter().map(|x| x * k).collect();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

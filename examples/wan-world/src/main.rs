@@ -104,9 +104,12 @@ fn main() -> anyhow::Result<()> {
     if let Some(n) = a.plain_frames {
         let req = praecise_diffusion::VideoRequest { prompt: a.prompt.clone(), negative_prompt: Some(a.negative.clone()), image: None, width: a.width, height: a.height, num_frames: n, fps: a.fps, steps: a.steps, guidance_scale: a.guidance, seed: a.seed };
         let v = wan.generate(&req)?;
-        let px = v.rgb.iter().map(|&b| f64::from(b)).collect::<Vec<_>>();
-        let mean = px.iter().sum::<f64>() / px.len() as f64;
-        let sd = (px.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / px.len() as f64).sqrt();
+        let count = v.rgb.len() as f64;
+        let mean = v.rgb.iter().map(|&b| f64::from(b)).sum::<f64>() / count;
+        let sd = (v.rgb.iter().map(|&b| {
+            let d = f64::from(b) - mean;
+            d * d
+        }).sum::<f64>() / count).sqrt();
         println!("plain: {} frames {}x{} in {:.1}s, {} evaluations, pixel mean {mean:.1} sd {sd:.1}", v.frames, v.width, v.height, t.elapsed().as_secs_f64(), v.evaluations);
         let mut f = std::fs::File::create(a.out.as_ref().expect("--out names the PPM"))?;
         write!(f, "P6\n{} {}\n255\n", v.width, v.height * v.frames)?;

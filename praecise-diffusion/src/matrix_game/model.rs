@@ -352,7 +352,7 @@ impl Transformer {
                 Some(((g, io), nkb, nmo)) => {
                     let u = self.pass(g, io, &latents, clip.latents, req.grid, &times(clip.latents, clip.held, hw, t), &ctx.states[1], &clip_pos, &act_clip, nkb, nmo, &clip_rays)?;
                     evaluations += 1;
-                    u.iter().zip(&full).map(|(u, c)| u + req.guidance_scale * (c - u)).collect()
+                    crate::video::guide_in_place(u, &full, req.guidance_scale)
                 }
                 None => full,
             };
@@ -365,7 +365,7 @@ impl Transformer {
 
 /// Per-token time features: `clean` frames at 0, the rest at `t`.
 fn times(frames: usize, clean: usize, hw: usize, t: f32) -> Vec<f32> {
-    (0..frames * hw).flat_map(|i| wan_dit::time_features(if i < clean * hw { 0.0 } else { t })).collect()
+    wan_dit::patch_times(frames * hw, clean * hw, t)
 }
 
 /// `[z][a + b][plane]` from `[z][a][plane]` and `[z][b][plane]`.

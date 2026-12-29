@@ -528,15 +528,17 @@ impl Flux3Transformer {
         g.finish(&outs.iter().flatten().copied().collect::<Vec<_>>())?;
 
         g.set_f32(freq_factors, &spatial_freq_factors(&cfg.axes_dim, cfg.head_dim, self.spatial_rope_scale));
-        let feats = |ts: &[f32]| ts.iter().flat_map(|&t| timestep_features(t * TIME_FACTOR, TIME_FEATURES)).collect::<Vec<f32>>();
+        let mut features = Vec::new();
         let pos = |ids: &[[i32; 4]]| rope_positions(&ids.iter().map(|p| p.map(|v| v as f32)).collect::<Vec<_>>());
         g.set_f32(txt_io.tokens, text.tokens);
-        g.set_f32(txt_io.t_feat, &feats(text.timesteps));
+        stream_times(text.timesteps, &mut features);
+        g.set_f32(txt_io.t_feat, &features);
         g.set_i32(txt_io.pos, &pos(text.ids));
         let mut all_ids: Vec<[i32; 4]> = text.ids.to_vec();
         for (s, io) in streams.iter().zip(&s_io) {
             g.set_f32(io.tokens, s.tokens);
-            g.set_f32(io.t_feat, &feats(s.timesteps));
+            stream_times(s.timesteps, &mut features);
+            g.set_f32(io.t_feat, &features);
             g.set_i32(io.pos, &pos(s.ids));
             all_ids.extend_from_slice(s.ids);
         }
@@ -577,6 +579,59 @@ pub mod release;
 pub mod sampling;
 pub mod text_encoder;
 pub mod video_vae;
+
+// A stream often shares one timestep across an entire image. Keep the
+// full per-token layout for video, actions and mixed conditioning.
+fn stream_times(ts: &[f32], out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(ts.len() * TIME_FEATURES);
+    for run in ts.chunk_by(|a, b| a.to_bits() == b.to_bits()) {
+        let row = timestep_features(run[0] * TIME_FACTOR, TIME_FEATURES);
+        for _ in run {
+            out.extend_from_slice(&row);
+        }
+    }
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::*;
+
+    fn reference(ts: &[f32]) -> Vec<f32> {
+        ts.iter().flat_map(|&t| timestep_features(t * TIME_FACTOR, TIME_FEATURES)).collect()
+    }
+
+    #[test]
+    fn stream_times_keep_each_tokens_features() {
+        let mut out = Vec::new();
+        for ts in [&[0.0, -0.0, 0.5, 0.5, 0.0, 1.0, 1.0][..], &[0.25; 32], &[1.0], &[]] {
+            stream_times(ts, &mut out);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&out), bits(&reference(ts)));
+        }
+    }
+
+    #[test]
+    #[ignore = "timing of an image stream"]
+    fn bench_stream_times() {
+        use std::{hint::black_box, time::Instant};
+        let ts = vec![0.75; 4096];
+        let mut out = Vec::new();
+        let (mut original, mut grouped) = (Vec::new(), Vec::new());
+        for _ in 0..9 {
+            let start = Instant::now();
+            let expected = reference(black_box(&ts));
+            original.push(start.elapsed());
+            let start = Instant::now();
+            stream_times(black_box(&ts), &mut out);
+            grouped.push(start.elapsed());
+            assert_eq!(expected, out);
+        }
+        original.sort();
+        grouped.sort();
+        eprintln!("FLUX.3 time features, {} tokens, median us: per token {}, grouped {}", ts.len(), original[4].as_micros(), grouped[4].as_micros());
+    }
+}
 
 #[cfg(test)]
 mod parity;

@@ -435,6 +435,10 @@ impl QwenImageTransformer {
     /// # Errors
     /// Inputs that disagree with the shapes, or a backend failure.
     pub fn forward(&self, img: &[f32], text: &[f32], images: &[(usize, usize)], t: f32) -> Result<Vec<f32>> {
+        self.run_transformer(img, text, images, t, false)
+    }
+
+    fn run_transformer(&self, img: &[f32], text: &[f32], images: &[(usize, usize)], t: f32, target_only: bool) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
         let n_img: usize = images.iter().map(|(h, w)| h * w).sum();
         let n_target = images.first().map_or(0, |(h, w)| h * w);
@@ -455,7 +459,13 @@ impl QwenImageTransformer {
         g.set_f32(io.cos, &cos);
         g.set_f32(io.sin, &sin);
         g.compute()?;
-        Ok(g.read_f32(io.out))
+        if target_only {
+            let mut out = vec![0.0; n_target * cfg.out_dim() as usize];
+            g.read_f32_prefix(io.out, &mut out);
+            Ok(out)
+        } else {
+            Ok(g.read_f32(io.out))
+        }
     }
 }
 
