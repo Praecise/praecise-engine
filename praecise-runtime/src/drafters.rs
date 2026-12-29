@@ -161,6 +161,29 @@ pub const CATALOGUE: &[Drafter] = &[
         licence: Licence::Apache2,
         trained_block_size: 8,
     },
+    // Each publisher checkpoint has its own matching assistant. All three
+    // dflash_config blocks use 16 positions and target layers 1,13,25,37,49.
+    Drafter {
+        repo: "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        target: "meta-models/Muse-Glimmer-1.5-30B",
+        algorithm: DraftAlgorithm::DFlash2,
+        licence: Licence::Apache2,
+        trained_block_size: 16,
+    },
+    Drafter {
+        repo: "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant",
+        target: "meta-models/Muse-Glimmer-1.5-30B-INT4",
+        algorithm: DraftAlgorithm::DFlash2,
+        licence: Licence::Apache2,
+        trained_block_size: 16,
+    },
+    Drafter {
+        repo: "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+        target: "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+        algorithm: DraftAlgorithm::DFlash2,
+        licence: Licence::Apache2,
+        trained_block_size: 16,
+    },
     Drafter {
         repo: "z-lab/Muse-Glimmer-30B-DFlash2",
         target: "Muse-Glimmer-30B",
@@ -435,6 +458,18 @@ mod tests {
         // drafter, and it must not be handed back by a convenience lookup.
         assert!(for_target("GLM-5.3-Flash").is_none());
         assert!(for_target("Qwen/Qwen3.8-27B").is_some());
+    }
+
+    #[test]
+    fn glimmer_assistants_are_specific_to_the_target() {
+        for suffix in ["", "-INT4", "-NVFP4"] {
+            let target = format!("meta-models/Muse-Glimmer-1.5-30B{suffix}");
+            let d = for_target(&target).unwrap();
+            assert_eq!(d.repo, format!("{target}-assistant"));
+            assert_eq!(d.trained_block_size, 16);
+            assert_eq!(d.algorithm, DraftAlgorithm::DFlash2);
+        }
+        assert!(for_target("meta-models/Muse-Glimmer-1.5-30B-GGUF").is_none());
     }
 
     #[test]

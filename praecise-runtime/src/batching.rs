@@ -1299,6 +1299,7 @@ struct Sequence {
     /// sequence (asserted wherever a slot is read).
     seq_id: i32,
     sampler: LlamaSampler,
+    plain_greedy: bool,
     token_tx: Option<tokio::sync::mpsc::Sender<String>>,
     result_tx: Option<tokio::sync::oneshot::Sender<Result<InferenceResult>>>,
     decoder: encoding_rs::Decoder,
@@ -1700,6 +1701,9 @@ fn next_token(seq: &mut Sequence, ctx: &llama_cpp_2::context::LlamaContext, logi
             seq.forced_tokens += 1;
             token
         }
+        None if seq.plain_greedy && logits_idx >= 0 => crate::sampling::unique_argmax(ctx.get_logits_ith(logits_idx))
+            .map(LlamaToken)
+            .unwrap_or_else(|| seq.sampler.sample(ctx, logits_idx)),
         None => seq.sampler.sample(ctx, logits_idx),
     }
 }
@@ -3304,6 +3308,7 @@ impl Sequence {
         Sequence {
             seq_id: -1,
             sampler: build_sampler(&config, model.n_vocab()),
+            plain_greedy: crate::sampling::plain_greedy(&config),
             token_tx,
             result_tx: Some(result_tx),
             decoder: encoding_rs::UTF_8.new_decoder(),
@@ -3746,6 +3751,7 @@ mod prefix_tests {
         Sequence {
             seq_id,
             sampler: LlamaSampler::greedy(),
+            plain_greedy: false,
             token_tx: None,
             result_tx: Some(result_tx),
             decoder: encoding_rs::UTF_8.new_decoder(),

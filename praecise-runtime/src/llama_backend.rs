@@ -51,6 +51,7 @@ pub struct LlamaCppBackend {
     n_batch: usize,
     context_size: u32,
     positions: Vec<usize>,
+    decode_seen: Vec<bool>,
     /// Row of the last decode that holds each sequence's logits.
     logit_row: Vec<Option<i32>>,
     stats: BackendStats,
@@ -82,6 +83,21 @@ impl LlamaCppBackend {
     /// [`Error::Inference`] when the budget is below the needs, or llama.cpp
     /// refuses the file or the context.
     pub fn load_with(backend: Arc<LlamaBackend>, spec: &ModelSpec, budget: &BackendBudget) -> Result<Self> {
+        Self::load_with_microbatch(backend, spec, budget, None)
+    }
+
+    /// As [`Self::load_with`], with an optional cap on the physical rows
+    /// per graph. Logical batch and KV capacity stay unchanged. Benchmark
+    /// prefill and decode before choosing a cap for a particular model.
+    ///
+    /// # Errors
+    /// As [`Self::load_with`]. A cap requires a causal decoder.
+    pub fn load_with_microbatch(
+        backend: Arc<LlamaBackend>,
+        spec: &ModelSpec,
+        budget: &BackendBudget,
+        cap: Option<NonZeroU32>,
+    ) -> Result<Self> {
         let needs = Self::needs(spec)?;
         if budget.total_bytes() < needs.floor_bytes() {
             return Err(Error::InsufficientMemory {
@@ -90,10 +106,9 @@ impl LlamaCppBackend {
                 available_mb: budget.total_bytes() >> 20,
             });
         }
-        let mut mp = LlamaModelParams::default();
-        if spec.accelerated {
-            mp = mp.with_n_gpu_layers(u32::MAX);
-        }
+        // The backend defaults to -1 (offload every layer), even when
+        // callers explicitly request a CPU reference.
+        let mp = LlamaModelParams::default().with_n_gpu_layers(if spec.accelerated { u32::MAX } else { 0 });
         let model = Box::new(
             LlamaModel::load_from_file(&backend, &spec.path, &mp)
                 .map_err(|e| Error::Inference(format!("loading {}: {e}", spec.path.display())))?,
@@ -102,7 +117,16 @@ impl LlamaCppBackend {
         let n_ctx = spec.context_size.saturating_mul(seqs);
         let mut cp = LlamaContextParams::default()
             .with_n_ctx(NonZeroU32::new(n_ctx))
-            .with_n_seq_max(seqs);
+            .with_n_seq_max(seqs)
+            .with_offload_kqv(spec.accelerated)
+            .with_op_offload(spec.accelerated);
+        if let Some(cap) = cap {
+            if model.has_encoder() || !model.has_decoder() || model.is_diffusion() {
+                return Err(Error::Inference("microbatch tuning requires a causal decoder".into()));
+            }
+            let rows = cap.get().min(cp.n_ubatch());
+            cp = cp.with_n_ubatch(rows);
+        }
         if spec.threads > 0 {
             let t = i32::try_from(spec.threads).unwrap_or(i32::MAX);
             cp = cp.with_n_threads(t).with_n_threads_batch(t);
@@ -122,10 +146,17 @@ impl LlamaCppBackend {
             n_batch,
             context_size: spec.context_size,
             positions: vec![0; seqs as usize],
+            decode_seen: vec![false; seqs as usize],
             logit_row: vec![None; seqs as usize],
             stats: BackendStats::default(),
             prefix: None,
         })
+    }
+
+    /// Inspect metadata and buffer placement without opening a second copy.
+    #[must_use]
+    pub fn model(&self) -> &LlamaModel {
+        &self.model
     }
 
     /// Let the prefix store save and restore sequences of this backend.
@@ -185,6 +216,28 @@ impl LlamaCppBackend {
     }
 }
 
+/// Enumerate the conventional GGUF split that llama.cpp loads implicitly.
+/// Callers can use this same list for admission and checkpoint digests.
+///
+/// # Errors
+/// A numbered checkpoint must be opened at its first shard.
+pub fn weight_files(path: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+    let split = path.file_name().and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".gguf"))
+        .and_then(|base| base.rsplit_once("-of-"))
+        .and_then(|(first, total)| first.rsplit_once('-').map(|(stem, part)| (stem, part, total)))
+        .filter(|(_, part, total)| part.len() == 5 && total.len() == 5
+            && part.bytes().chain(total.bytes()).all(|b| b.is_ascii_digit()));
+    let Some((stem, part, total)) = split else {
+        return Ok(vec![path.to_owned()]);
+    };
+    let n: u16 = total.parse().map_err(batch_err)?;
+    if part != "00001" || n == 0 {
+        return Err(Error::Inference("open the first GGUF shard (-00001-of-NNNNN.gguf)".into()));
+    }
+    Ok((1..=n).map(|i| path.with_file_name(format!("{stem}-{i:05}-of-{total}.gguf"))).collect())
+}
+
 fn batch_err(e: impl std::fmt::Display) -> Error {
     Error::Inference(format!("llama.cpp batch: {e}"))
 }
@@ -197,7 +250,10 @@ impl ModelBackend for LlamaCppBackend {
     }
 
     fn needs(spec: &ModelSpec) -> Result<MemoryNeeds> {
-        let weights = std::fs::metadata(&spec.path)?.len();
+        let weights = weight_files(&spec.path)?.iter().try_fold(0u64, |sum, path| {
+            let bytes = std::fs::metadata(path)?.len();
+            sum.checked_add(bytes).ok_or_else(|| Error::Inference("GGUF size overflow".into()))
+        })?;
         Ok(MemoryNeeds { resident_bytes: weights, kv_bytes: 0, headroom_bytes: HEADROOM_BYTES, min_expert_cache_bytes: 0 })
     }
 
@@ -242,24 +298,26 @@ impl ModelBackend for LlamaCppBackend {
         if batch.len() > self.positions.len() {
             return Err(Error::Inference(format!("{} entries for {} sequences", batch.len(), self.positions.len())));
         }
-        let mut slots = Vec::with_capacity(batch.len());
+        self.decode_seen.fill(false);
         for &(seq, _) in batch {
             let i = self.slot(seq)?;
-            if slots.contains(&i) {
+            if self.decode_seen[i] {
                 return Err(Error::Inference(format!("sequence {seq} twice in one batch")));
             }
-            slots.push(i);
+            self.decode_seen[i] = true;
         }
         let started = Instant::now();
         self.batch.clear();
-        for (&(seq, token), &i) in batch.iter().zip(&slots) {
+        for &(seq, token) in batch {
+            let i = seq as usize;
             let pos = i32::try_from(self.positions[i]).map_err(batch_err)?;
             let seq_id = i32::try_from(seq).map_err(batch_err)?;
             self.batch.add(LlamaToken(token), pos, &[seq_id], true).map_err(batch_err)?;
         }
         self.ctx.decode(&mut self.batch).map_err(|e| Error::Inference(format!("decode failed: {e}")))?;
         self.logit_row.iter_mut().for_each(|r| *r = None);
-        for (row, &i) in slots.iter().enumerate() {
+        for (row, &(seq, _)) in batch.iter().enumerate() {
+            let i = seq as usize;
             self.positions[i] += 1;
             self.logit_row[i] = Some(i32::try_from(row).map_err(batch_err)?);
         }
@@ -275,6 +333,12 @@ impl ModelBackend for LlamaCppBackend {
         *rng ^= *rng >> 12;
         *rng ^= *rng << 25;
         *rng ^= *rng >> 27;
+        // Preserve the caller's RNG progression, including greedy draws.
+        if params.temperature <= 0.0 {
+            if let Some(token) = crate::sampling::unique_argmax(self.ctx.get_logits_ith(row)) {
+                return token;
+            }
+        }
         let seed = (rng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32;
         let mut sampler = if params.temperature <= 0.0 {
             LlamaSampler::greedy()
@@ -405,6 +469,21 @@ impl ModelBackend for LlamaCppBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_counts_the_complete_split_before_opening_a_model() {
+        let dir = std::env::temp_dir().join(format!("praecise-shards-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let first = dir.join("test-Q4-00001-of-00002.gguf");
+        let last = dir.join("test-Q4-00002-of-00002.gguf");
+        std::fs::write(&first, [0; 23]).unwrap();
+        let spec = ModelSpec::new(&first);
+        assert!(LlamaCppBackend::needs(&spec).is_err());
+        std::fs::write(&last, [0; 45]).unwrap();
+        assert_eq!(LlamaCppBackend::needs(&spec).unwrap().resident_bytes, 68);
+        assert!(LlamaCppBackend::needs(&ModelSpec::new(&last)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// The decision readout on a real instruct model, for the model gate.
     /// `PRAECISE_TEST_DECIDE_MODEL` is the path of a small instruct GGUF.

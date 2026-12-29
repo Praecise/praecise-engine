@@ -409,7 +409,7 @@ impl<'m> Pipeline<'m> {
         let mut logits = self.prefill(SEQ, 0, &tokens, self.max_rows)?;
 
         let n_vocab = self.model.n_vocab();
-        let greedy = plain_greedy(config);
+        let greedy = crate::sampling::plain_greedy(config);
         let mut selected = None;
         let mut sampler = crate::sampling::build_sampler_chain(config, n_vocab);
         let mut stream = crate::stream::StopStream::new(config.stop.clone())
@@ -508,34 +508,4 @@ impl Drop for Pipeline<'_> {
             let _ = t.join();
         }
     }
-}
-
-/// Only plain greedy generation can skip returning the score vector.
-fn plain_greedy(c: &crate::config::GenerationConfig) -> bool {
-    c.temperature == 0.0
-        && c.repeat_penalty == 1.0
-        && c.frequency_penalty == 0.0
-        && c.presence_penalty == 0.0
-        && c.top_k.is_none()
-        && c.min_p.is_none()
-        && (0.0..=1.0).contains(&c.top_p)
-        && c.response_format.is_none()
-        && c.draft_n.is_none()
-        && c.commitment_k.is_none()
-}
-
-#[test]
-fn compact_decode_preserves_sampler_controls() {
-    let mut c = crate::config::GenerationConfig {
-        temperature: 0.0, repeat_penalty: 1.0, ..Default::default()
-    };
-    assert!(plain_greedy(&c));
-    c.frequency_penalty = 0.25;
-    assert!(!plain_greedy(&c));
-    c.frequency_penalty = 0.0;
-    c.commitment_k = Some(5);
-    assert!(!plain_greedy(&c));
-    c.commitment_k = None;
-    c.temperature = 0.5;
-    assert!(!plain_greedy(&c));
 }

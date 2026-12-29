@@ -122,8 +122,8 @@ fn context(n_ctx: u32, n_ubatch: u32, n_threads: i32) -> LlamaContextParams {
 }
 
 /// The pooled vector of the input just decoded, cut and normalised.
-fn pooled(ctx: &LlamaContext<'_>, dimensions: Option<usize>) -> Result<Vec<f32>> {
-    let v = ctx.embeddings_seq_ith(0).map_err(inference)?;
+fn pooled(ctx: &LlamaContext<'_>, seq: i32, dimensions: Option<usize>) -> Result<Vec<f32>> {
+    let v = ctx.embeddings_seq_ith(seq).map_err(inference)?;
     let keep = match dimensions {
         Some(0) => return Err(inference("zero embedding dimensions requested")),
         Some(d) if d > v.len() => return Err(inference(format!("{d} dimensions requested of a {}-dimensional model", v.len()))),
@@ -159,6 +159,25 @@ fn fit(longest: usize, floor: u32, options: &EmbedOptions, model: &LlamaModel) -
 /// When the model has no chat template, an input does not fit the context,
 /// or the backend fails.
 pub fn embed(backend: &LlamaBackend, model: &LlamaModel, instruction_text: &str, inputs: &[&str], options: EmbedOptions) -> Result<Vec<Embedding>> {
+    embed_batched(backend, model, instruction_text, inputs, options, 8)
+}
+
+/// Pack short prompts into independent sequence IDs up to the existing
+/// token budget. Use a limit of 1 for the serial reference. Recurrent,
+/// hybrid and encoder models keep one sequence per graph.
+///
+/// # Errors
+/// As for [`embed`]. The maximum number of sequences must be in 1..=64.
+pub fn embed_batched(
+    backend: &LlamaBackend, model: &LlamaModel, instruction_text: &str,
+    inputs: &[&str], options: EmbedOptions, max_sequences: usize,
+) -> Result<Vec<Embedding>> {
+    if !(1..=64).contains(&max_sequences) {
+        return Err(inference("embedding sequence limit must be in 1..=64"));
+    }
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut tokenized = Vec::with_capacity(inputs.len());
     for text in inputs {
         let p = prompt(model, instruction_text, text)?;
@@ -168,15 +187,39 @@ pub fn embed(backend: &LlamaBackend, model: &LlamaModel, instruction_text: &str,
     }
     let longest = tokenized.iter().map(Vec::len).max().unwrap_or(0);
     let n_ctx = fit(longest, 256, &options, model)?;
-    let mut ctx = model.new_context(backend, context(n_ctx, n_ctx, options.n_threads)).map_err(inference)?;
+    let limit = if model.is_recurrent() || model.is_hybrid() || model.has_encoder() || !model.has_decoder() {
+        1
+    } else {
+        max_sequences.min(inputs.len())
+    };
+    let mut params = context(n_ctx, n_ctx, options.n_threads);
+    if limit > 1 {
+        params = params.with_kv_unified(true).with_n_seq_max(limit as u32);
+    }
+    let mut ctx = model.new_context(backend, params).map_err(inference)?;
     let mut batch = LlamaBatch::new(n_ctx as usize, 1);
     let mut out = Vec::with_capacity(inputs.len());
-    for (index, tokens) in tokenized.iter().enumerate() {
+    while out.len() < tokenized.len() {
+        let start = out.len();
         ctx.clear_kv_cache();
         batch.clear();
-        batch.add_sequence(tokens, 0, false).map_err(inference)?;
+        let mut count = 0;
+        for tokens in tokenized[start..].iter().take(limit) {
+            if tokens.is_empty() {
+                return Err(inference("empty embedding token sequence"));
+            }
+            if batch.n_tokens() as usize + tokens.len() > n_ctx as usize {
+                break;
+            }
+            batch.add_sequence(tokens, count, false).map_err(inference)?;
+            count += 1;
+        }
         ctx.decode(&mut batch).map_err(inference)?;
-        out.push(Embedding { index, vector: pooled(&ctx, options.dimensions)?, tokens: tokens.len() });
+        for seq in 0..count {
+            let index = start + seq as usize;
+            let vector = pooled(&ctx, seq, options.dimensions)?;
+            out.push(Embedding { index, vector, tokens: tokenized[index].len() });
+        }
     }
     Ok(out)
 }
@@ -244,7 +287,7 @@ pub fn embed_media(
         chunks
             .eval_chunks(projector, &mut ctx, 0, 0, n_batch, true)
             .map_err(|e| inference(format!("the input could not be evaluated: {e}")))?;
-        out.push(Embedding { index, vector: pooled(&ctx, options.dimensions)?, tokens: lengths[index] });
+        out.push(Embedding { index, vector: pooled(&ctx, 0, options.dimensions)?, tokens: lengths[index] });
     }
     Ok(out)
 }

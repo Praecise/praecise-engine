@@ -545,6 +545,33 @@ impl LlamaModel {
         unsafe { llama_cpp_sys_2::llama_model_n_cls_out(self.model.as_ptr()) }
     }
 
+    /// Name of the ggml device owning a named weight's buffer, if allocated.
+    /// Placement is evidence about storage. Individual operations can still
+    /// be scheduled elsewhere.
+    #[must_use]
+    pub fn tensor_device(&self, name: &str) -> Option<String> {
+        use llama_cpp_sys_2 as sys;
+        let name = CString::new(name).ok()?;
+        // SAFETY: the model owns the tensor and its buffer for the duration
+        // of this borrow. Copy the device name before returning to the caller.
+        unsafe {
+            let t = sys::llama_model_get_tensor(self.model.as_ptr(), name.as_ptr()).as_ref()?;
+            if t.buffer.is_null() {
+                return None;
+            }
+            let buft = sys::ggml_backend_buffer_get_type(t.buffer);
+            if buft.is_null() {
+                return None;
+            }
+            let dev = sys::ggml_backend_buft_get_device(buft);
+            if dev.is_null() {
+                return None;
+            }
+            let p = sys::ggml_backend_dev_name(dev);
+            (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned())
+        }
+    }
+
     /// Returns the total size of all the tensors in the model in bytes.
     pub fn size(&self) -> u64 {
         unsafe { llama_cpp_sys_2::llama_model_size(self.model.as_ptr()) }

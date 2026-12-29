@@ -112,3 +112,7 @@ required-features = ["bundled-llama"]
 [[example]]
 name = "attest_measure"
 required-features = ["bundled-llama"]
+
+[[example]]
+name = "decode_sweep"
+required-features = ["bundled-llama"]

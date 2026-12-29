@@ -60,3 +60,98 @@ pub fn build_sampler_chain_with_grammar(
     stages.push(LlamaSampler::dist(config.seed as u32));
     LlamaSampler::chain_simple(stages)
 }
+
+/// Only the unmodified greedy distribution may skip the sampler chain.
+pub(crate) fn plain_greedy(c: &crate::config::GenerationConfig) -> bool {
+    c.temperature == 0.0
+        && c.repeat_penalty == 1.0
+        && c.frequency_penalty == 0.0
+        && c.presence_penalty == 0.0
+        && c.top_k.is_none()
+        && c.min_p.is_none()
+        && (0.0..=1.0).contains(&c.top_p)
+        && c.response_format.is_none()
+        && c.draft_n.is_none()
+        && c.commitment_k.is_none()
+}
+
+#[test]
+fn compact_decode_preserves_sampler_controls() {
+    let mut c = crate::config::GenerationConfig {
+        temperature: 0.0, repeat_penalty: 1.0, ..Default::default()
+    };
+    assert!(plain_greedy(&c));
+    c.frequency_penalty = 0.25;
+    assert!(!plain_greedy(&c));
+    c.frequency_penalty = 0.0;
+    c.commitment_k = Some(5);
+    assert!(!plain_greedy(&c));
+    c.commitment_k = None;
+    c.temperature = 0.5;
+    assert!(!plain_greedy(&c));
+}
+
+/// Select a unique, finite winner without materializing a candidate array.
+/// Separate the reduction and index lookup so the compiler can vectorize
+/// both loops. Ties and nonfinite rows stay on the original sampler path.
+pub(crate) fn unique_argmax(logits: &[f32]) -> Option<i32> {
+    const LANES: usize = 16;
+    if logits.is_empty() || logits.len() > i32::MAX as usize {
+        return None;
+    }
+    let (chunks, tail) = logits.as_chunks::<LANES>();
+    let mut peaks = [f32::NEG_INFINITY; LANES];
+    let mut magnitudes = [0u32; LANES];
+    for values in chunks {
+        for lane in 0..LANES {
+            let v = values[lane];
+            peaks[lane] = v.max(peaks[lane]);
+            // Positive IEEE 754 bit patterns sort infinities and all NaNs
+            // above finite values, including NaNs ignored by f32::max.
+            magnitudes[lane] = v.abs().to_bits().max(magnitudes[lane]);
+        }
+    }
+    if magnitudes.iter().any(|&v| v >= f32::INFINITY.to_bits()) || !tail.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let best = peaks.into_iter().chain(tail.iter().copied()).fold(f32::NEG_INFINITY, f32::max);
+    let mut count = 0u32;
+    let mut winner = 0u32;
+    for (i, &v) in logits.iter().enumerate() {
+        let hit = u32::from(v == best);
+        count += hit;
+        winner |= (i as u32) * hit;
+    }
+    (count == 1).then_some(winner as i32)
+}
+
+#[test]
+fn compact_answer_requires_a_unique_finite_winner() {
+    assert_eq!(unique_argmax(&[-2., -2., -1.]), Some(2));
+    assert_eq!(unique_argmax(&[0., -0., -1.]), None);
+    assert_eq!(unique_argmax(&[f32::NAN, 1.]), None);
+    assert_eq!(unique_argmax(&[]), None);
+}
+
+#[test]
+fn fast_path_matches_a_scalar_scan_across_blocks_and_tails() {
+    for len in 1..=97 {
+        let mut row = vec![-9.0; len];
+        for i in 0..len {
+            row[i] = -3.0;
+            assert_eq!(unique_argmax(&row), Some(i as i32));
+            for j in [0, len - 1, (i + 1) % len, (i + 16) % len] {
+                if i != j {
+                    row[j] = -3.0;
+                    assert_eq!(unique_argmax(&row), None);
+                    row[j] = -9.0;
+                }
+            }
+            for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+                row[i] = bad;
+                assert_eq!(unique_argmax(&row), None);
+            }
+            row[i] = -9.0;
+        }
+    }
+}
