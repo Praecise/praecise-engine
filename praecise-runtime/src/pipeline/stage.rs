@@ -331,6 +331,11 @@ fn run_forward(ctx: &mut LlamaContext<'_>, f: Forward, n_embd: usize, opts: &Sta
     }
     ctx.decode(&mut batch).map_err(|e| format!("decode: {e}"))?;
     if last {
+        if f.outputs == [super::wire::GREEDY] {
+            if let Some(token) = unique_argmax(ctx.get_logits_ith(0)) {
+                return Ok(Message::Token { ticket: f.ticket, token });
+            }
+        }
         let mut data = Vec::new();
         let mut n = 0u32;
         let mut width = 0u32;
@@ -350,4 +355,30 @@ fn run_forward(ctx: &mut LlamaContext<'_>, f: Forward, n_embd: usize, opts: &Sta
         }
         Ok(Message::Forward(Forward { hidden, ..f }))
     }
+}
+
+/// Keep ties and nonfinite distributions on the original sampler path.
+fn unique_argmax(logits: &[f32]) -> Option<i32> {
+    let mut best = f32::NEG_INFINITY;
+    let mut winner = None;
+    for (i, &v) in logits.iter().enumerate() {
+        if !v.is_finite() {
+            return None;
+        }
+        if v > best {
+            best = v;
+            winner = i32::try_from(i).ok();
+        } else if v == best {
+            winner = None;
+        }
+    }
+    winner
+}
+
+#[test]
+fn compact_answer_requires_a_unique_finite_winner() {
+    assert_eq!(unique_argmax(&[-2., -2., -1.]), Some(2));
+    assert_eq!(unique_argmax(&[0., -0., -1.]), None);
+    assert_eq!(unique_argmax(&[f32::NAN, 1.]), None);
+    assert_eq!(unique_argmax(&[]), None);
 }

@@ -36,7 +36,7 @@ unsafe impl Send for Ds4Stage {}
 impl Ds4Stage {
     /// Open layers `layer_lo..=layer_hi` of the file at `model_path`, with
     /// the default context and the backend of the build (CUDA with
-    /// `ds4-cuda`). `memory` is the resident and expert-cache split (see
+    /// `ds4-cuda`, Metal with `ds4-metal`). `memory` is the resident and expert-cache split (see
     /// [`plan_memory`](super::plan_memory)); a stage needs far less than the
     /// whole model, so it may be built directly.
     ///

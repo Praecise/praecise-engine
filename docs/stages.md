@@ -3,6 +3,11 @@
 A stage is a layer range of one model on one node. A chain of stages on several
 nodes runs the model, each stage passing the hidden state to the next.
 
+This page covers `ModelBackend::load_stage`. The separate llama.cpp
+`pipeline` module has its own graph allowlist and [two-host placement
+planner](distributed-experts.md#layer-parallelism). The expert worker protocol
+splits FFNs inside a block. It has a separate memory budget and transport.
+
 ## Design
 
 - `StageRunner` takes the hidden states of a token chunk and returns the hidden

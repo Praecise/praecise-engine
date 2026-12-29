@@ -55,10 +55,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     let mut options = OpenOptions::new(memory);
     options.context_size = ctx;
-    options.cuda = !cpu && cfg!(feature = "ds4-cuda");
+    if cpu {
+        options.use_cpu();
+    }
     let t = Instant::now();
     let engine = open(&model, &options)?;
-    eprintln!("loaded in {:.1} s (cuda: {})", t.elapsed().as_secs_f64(), options.cuda);
+    eprintln!("loaded in {:.1} s (backend {})", t.elapsed().as_secs_f64(), options.backend_name());
     let request = Ds4Request { prompt, max_tokens, temperature: 0.0, ..Ds4Request::default() };
     let out = engine.generate(&request, &AtomicBool::new(false), |piece| {
         print!("{piece}");

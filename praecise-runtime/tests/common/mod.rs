@@ -23,7 +23,7 @@ pub fn backend() -> &'static LlamaBackend {
     static B: OnceLock<LlamaBackend> = OnceLock::new();
     B.get_or_init(|| {
         let mut b = LlamaBackend::init().expect("backend");
-        b.void_logs();
+        if std::env::var_os("PRAECISE_TEST_VERBOSE").is_none() { b.void_logs(); }
         b
     })
 }

@@ -2,6 +2,14 @@
 
 Raw bindings to llama.cpp, with a cargo feature for each ggml backend.
 
+This fork requires CMake 3.19+ for the [layer-stage build fix](stage-graph.cmake).
+The fix locates the last residual before deferred graph expansion, in a copy
+of `llama-model.cpp` generated in the build tree. The submodule stays clean.
+Recheck the patch and [pipeline parity](../docs/distributed-experts.md#layer-parallelism)
+when updating the pin. The standalone CMake build of the submodule omits
+this Cargo integration. See [Apple silicon and CUDA](../docs/macos-acceleration.md)
+for measured coverage and build flags.
+
 See [llama-cpp-2](https://crates.io/crates/llama-cpp-2) for a safe API.
 
 | Feature | Backend | Silicon |

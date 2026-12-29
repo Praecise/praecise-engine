@@ -24,7 +24,10 @@ struct Args {
     checkpoint: Vec<PathBuf>,
     /// Directory holding `text_encoder/` and `tokenizer/tokenizer.json`.
     #[arg(long)]
-    text: PathBuf,
+    text: Option<PathBuf>,
+    /// Release the prompt encoder before loading the renderer.
+    #[arg(long)]
+    staged: bool,
     /// What to show.
     #[arg(long)]
     prompt: String,
@@ -72,13 +75,11 @@ fn main() -> anyhow::Result<()> {
     let precision = match a.precision.as_str() {
         "f32" => Precision::F32,
         "q8_0" => Precision::Q8_0,
-        _ => Precision::Bf16,
+        "bf16" => Precision::Bf16,
+        other => anyhow::bail!("unknown precision {other}"),
     };
     let threads = std::thread::available_parallelism().map_or(8, usize::from);
     let opts = LoadOptions { precision, cpu_threads: threads, device: None };
-    let t = Instant::now();
-    let p = Ltx2Pipeline::load_dir(&a.checkpoint, &a.text, opts)?;
-    println!("loaded on {} in {:.1}s, {:.2} GB resident", p.device(), t.elapsed().as_secs_f64(), p.resident_bytes() as f64 / 1e9);
     let base = if a.distilled { Ltx2Request::distilled(String::new(), a.upsample) } else { Ltx2Request::default() };
     let req = Ltx2Request {
         prompt: a.prompt.clone(),
@@ -92,14 +93,23 @@ fn main() -> anyhow::Result<()> {
         ..base
     };
     let t = Instant::now();
-    let out = p.generate(&req)?;
+    let out = if a.staged {
+        Ltx2Pipeline::generate_staged(&a.checkpoint, a.text.as_deref(), opts, &req)?
+    } else {
+        let p = match &a.text {
+            Some(text) => Ltx2Pipeline::load_dir(&a.checkpoint, text, opts)?,
+            None => Ltx2Pipeline::load_sources(&a.checkpoint, opts)?,
+        };
+        println!("loaded on {} in {:.1}s, {:.2} GB device and {:.2} GB host weights",
+            p.device(), t.elapsed().as_secs_f64(), p.resident_bytes() as f64 / 1e9, p.host_bytes() as f64 / 1e9);
+        p.generate(&req)?
+    };
     let v = &out.video;
-    let px = v.rgb.iter().map(|&b| f64::from(b)).collect::<Vec<_>>();
-    let mean = px.iter().sum::<f64>() / px.len() as f64;
-    let sd = (px.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / px.len() as f64).sqrt();
+    let mean = v.rgb.iter().map(|&b| f64::from(b)).sum::<f64>() / v.rgb.len() as f64;
+    let sd = (v.rgb.iter().map(|&b| (f64::from(b) - mean).powi(2)).sum::<f64>() / v.rgb.len() as f64).sqrt();
     let tm = v.timings;
     println!(
-        "clip: {} frames {}x{} in {:.1}s (encode {} ms, denoise {} ms, decode {} ms), {} evaluations, pixel mean {mean:.1} sd {sd:.1}",
+        "clip: {} frames {}x{} in {:.1}s including load (encode {} ms, denoise {} ms, decode {} ms), {} evaluations, pixel mean {mean:.1} sd {sd:.1}",
         v.frames,
         v.width,
         v.height,

@@ -86,7 +86,20 @@ fn read_ppm(path: &Path) -> anyhow::Result<RgbImage> {
     Ok(RgbImage { width, height, rgb })
 }
 
-/// Peak resident memory of this process, from the kernel (Linux).
+/// Darwin reports peak RSS in bytes. Shared GPU allocations can overlap RSS.
+#[cfg(target_os = "macos")]
+fn peak_rss_gib() -> Option<f64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initialises the whole output on success.
+    unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
+            return None;
+        }
+        Some(usage.assume_init().ru_maxrss as f64 / (1u64 << 30) as f64)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn peak_rss_gib() -> Option<f64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let kb: f64 = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?.trim().trim_end_matches("kB").trim().parse().ok()?;

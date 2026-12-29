@@ -192,7 +192,16 @@ pub const SYSTEMS: &[System] = &[
         Basis::Vendor,
     ),
     system(
-        "Apple M5 Max",
+        "Apple M5 Max (32-core GPU)",
+        Vendor::Apple,
+        36,
+        460.0,
+        true,
+        Shipping,
+        Basis::Vendor,
+    ),
+    system(
+        "Apple M5 Max (40-core GPU)",
         Vendor::Apple,
         128,
         614.0,
@@ -403,13 +412,23 @@ mod tests {
     }
 
     #[test]
+    fn studio_base_and_max_configurations_have_different_limits() {
+        let base = find("M5 Max (32-core GPU)");
+        let max = find("M5 Max (40-core GPU)");
+        assert!(!base.fits(40_000_000_000));
+        assert!(max.fits(40_000_000_000));
+        assert!((base.decode_ceiling(10_000_000_000, 1.0) - 46.0).abs() < 0.01);
+    }
+
+    #[test]
     fn the_same_arithmetic_ranks_every_vendor() {
         let bytes = 3_820_000_000;
         let order = [
             "M6",
             "Strix Halo",
             "GB10",
-            "M5 Max",
+            "M5 Max (32-core GPU)",
+            "M5 Max (40-core GPU)",
             "R9700",
             "M5 Ultra",
             "MI355X",

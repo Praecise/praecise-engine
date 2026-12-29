@@ -9,7 +9,7 @@ copyright notice are kept in the vendored submodule (`ds4-sys/ds4/LICENSE`,
 ## Pieces
 
 - `ds4-sys`: builds the vendored submodule and exposes a small C shim
-  (`src/shim.c`). Features: `cuda` (needs `nvcc`).
+  (`src/shim.c`). Choose `cuda` with nvcc or `metal` on macOS.
 - `praecise_runtime::ds4::native::NativeCore`: the `ModelBackend` for ds4, one
   sequence.
 - `Ds4Engine<C: ModelBackend>`: generation (chat template, stop handling,
@@ -46,6 +46,21 @@ therefore holds one ds4 model per node.
 cargo build --release -p praecise-runtime --features ds4        # CPU build
 cargo build --release -p praecise-runtime --features ds4-cuda   # adds CUDA; needs nvcc
 ```
+
+On macOS, the Metal build compiles the Objective-C backend and embeds the
+shader sources in the patched copy. The loader still honors explicit shader
+path overrides. Launching from another working directory needs no shader
+install. The original CPU and CUDA ABI is preserved. Metal has a separate
+`pd4_open_metal` entry point. Use `OpenOptions::use_cpu()` for a CPU control.
+
+```sh
+cargo build --locked --release -p praecise-runtime --features ds4-metal
+cargo test --locked --release -p ds4-sys --features metal --test metal -- --ignored
+```
+
+The test dispatches a vector addition on the GPU. The default 47.5 GiB
+minimum grant exceeds a 36 GB Mac's capacity. Full Ergo inference and stage
+parity on Metal remain open. See [the Mac guide](macos-acceleration.md).
 
 The CUDA build compiles `ds4_cuda.cu` and the vendored mmq kernels with `nvcc`.
 `build.rs` removes inherited `CXXFLAGS`, `HOST_CXXFLAGS` and `TARGET_CXXFLAGS`

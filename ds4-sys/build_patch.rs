@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Top-level files of ds4 with these extensions are copied.
-const EXTENSIONS: &[&str] = &["c", "h", "inc", "cu", "cuh"];
+const EXTENSIONS: &[&str] = &["c", "h", "inc", "cu", "cuh", "m"];
 /// Directories copied whole.
 const TREES: &[&str] = &["cuda", "third_party", "metal", "rocm"];
 /// Other top-level files copied (patches may touch them).

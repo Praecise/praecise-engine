@@ -17,6 +17,31 @@ the default. [docs/hardware.md](docs/hardware.md) says what is supported on
 each and how far each claim has been proved;
 [docs/silicon-coverage.md](docs/silicon-coverage.md) is the plan behind it.
 
+## Run on Apple silicon
+
+Install the Xcode command line tools, Rust, CMake 3.19+ and Ninja. From the repository
+root, set `GGUF` to a local model. The first check needs no weights.
+
+```sh
+git submodule update --init --recursive
+scripts/check-gpu.sh metal
+cargo run --locked --release -p simple --features metal -- \
+  --ctx-size 4096 --n-len 128 -p "List three prime numbers." local "$GGUF"
+```
+
+Metal runs GGUF text and vision inference and ggml diffusion graphs. The
+[Mac guide](docs/macos-acceleration.md) includes MiniCPM5 and Ministral
+measurements, FLUX and LTX commands, a sparse 3D test and a CUDA C++ kernel
+compiled for Apple GPUs. Use `cuda` on an NVIDIA machine for native CUDA.
+
+For distributed workloads, start with [expert and layer placement](docs/distributed-experts.md).
+The expert controller can split the weights and computation of a MiniCPM5
+MoE layer over authenticated SSH connections. The measured three-Mac run
+trades latency for capacity. A separate two-Studio layer split ran MiniCPM5
+1B end to end. Sending a token for plain greedy decode doubled median
+throughput on that link, from 18.3 to 36.8 tokens/s. One Mac was faster
+for this small model.
+
 ## Design
 
 ```
@@ -113,8 +138,9 @@ the other.
   run across machines ([docs/stages.md](docs/stages.md)).
 - **Planned, not measured:** a native expert store ([docs/roadmap.md](docs/roadmap.md)).
 
-Feature flags on `praecise-runtime`: `ds4` links ds4 (CPU build); `ds4-cuda`
-adds its CUDA backend and needs `nvcc`; `bundled-llama` builds llama.cpp.
+On `praecise-runtime`, `ds4` builds the CPU backend. Choose `ds4-cuda`
+with nvcc or `ds4-metal` on macOS to enable one ds4 GPU backend. The
+`bundled-llama` feature builds llama.cpp.
 
 ```sh
 cargo build --release -p praecise-runtime --features ds4-cuda
@@ -195,7 +221,7 @@ Backend::Vllm.ensure_reaches(&machine)?;        // refuses, naming the backends 
 | NVIDIA GPUs | `cuda`, `vulkan` | TensorRT, CUDA | vLLM, SGLang, TensorRT-LLM, transformers |
 | AMD Radeon, Instinct, Ryzen | `rocm`, `vulkan`; `zendnn` on Zen CPUs | MIGraphX; Vitis AI on the NPU | vLLM, SGLang, transformers |
 | Intel Arc, Xe, Core Ultra NPU, Gaudi | `sycl`, `openvino`, `vulkan` | OpenVINO | vLLM, SGLang, transformers, OpenVINO GenAI |
-| Apple M-series | `metal` | CoreML | none (hosts need Linux) |
+| Apple M-series | `metal`, `ds4-metal`, wgpu experts | CoreML | none (hosts need Linux) |
 | Qualcomm Adreno, Hexagon | `opencl`, `hexagon` | QNN | none |
 | Arm CPUs, Mali | `kleidiai`, `vulkan` | WebGPU | none |
 | Huawei Ascend | `cann` | CANN | vLLM, SGLang, transformers |
@@ -415,8 +441,8 @@ is only as right as its assumptions, and the only test of those is measurement.
 
 - `llama-cpp-sys-2` — low-level FFI; pulls the llama.cpp backend (the Praecise
   fork, synced with upstream llama.cpp v1.1.1 of 2026-12-04, which adds Qwen4 and its
-  `qwen4` pre-tokenizer on top of 1.1.0 (Inkling 2 and Inkling 2 Mini); that sync is built on the CPU only, and no GPU backend
-  has been compiled against it).
+  `qwen4` pre-tokenizer on top of 1.1.0). See the [Metal results](docs/macos-acceleration.md)
+  for this fork's pinned build.
 - `llama-cpp-2` — safe Rust bindings, including the speculative-decode primitives.
 - `praecise-hardware` — the hardware layer: which accelerators a machine has
   (every vendor, read from the operating system), which backend drives each,
@@ -457,7 +483,9 @@ is only as right as its assumptions, and the only test of those is measurement.
   (AVX-512-VNNI, AVX-VNNI, the Arm dot-product extension), CUDA or any other
   GPU through wgpu. The `cuda` feature builds for the CUDA toolkit
   that nvcc reports (12 or 13); `cuda-12` and `cuda-13` pin the version on a
-  build host without a toolkit.
+  build host without a toolkit. The wgpu kernel reads Q4_K, Q6_K and Q8_0
+  blocks directly and keeps FFN intermediates on the GPU. See the
+  [worker and cache guide](docs/distributed-experts.md).
 
 ## Consuming Praecise Engine
 

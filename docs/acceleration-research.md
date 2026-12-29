@@ -1,5 +1,10 @@
 # Acceleration research — what Praecise Engine should implement
 
+For the December 2026 follow-up see [Mac GPU measurements and CUDA
+portability](macos-acceleration.md) and [expert and layer distribution](distributed-experts.md).
+They include the packed expert kernels, paired greedy generation measurements
+and limits of the current model coverage.
+
 Surveyed August 2026 against llama.cpp, vLLM, SGLang and unsloth, with a
 November 2026 addendum at the end. Every claim
 below was checked against source, release notes or a paper at the time of

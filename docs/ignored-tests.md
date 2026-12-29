@@ -5,7 +5,7 @@ Every `#[ignore]` test in the engine crates, by file. Each needs something the d
 under a named gate job instead. Regenerate with the script in this file's git history; keep it
 in step when a test is added or removed.
 
-162 tests in 58 files.
+174 tests in 67 files, including the ds4 Metal dispatch check.
 
 ## Named jobs
 
@@ -214,7 +214,8 @@ in step when a test is added or removed.
 - `zimage_parity_decoder`: needs the reference fixtures
 - `zimage_parity_whole_pipeline`: needs the reference fixtures
 
-## `praecise-onnx/src/forecast.rs` (2)
+## `praecise-onnx/src/forecast.rs` (3)
+- `chronos2_uses_what_is_known_ahead` requires `PRAECISE_CHRONOS2_ONNX`.
 - `t0_matches_the_reference_runtime`: needs the T0 graph and its reference output: PRAECISE_T0_ONNX, PRAECISE_T0_EXPECTED
 - `chronos2_reads_a_quantile_major_output`: needs the Chronos-2 graph: PRAECISE_CHRONOS2_ONNX
 
@@ -228,7 +229,8 @@ in step when a test is added or removed.
 - `text_embedding_modernbert_ranks_the_relevant_document_first`: needs ModernBERT-embed base: PRAECISE_TEXT_ENCODER_ONNX, PRAECISE_TEXT_TOKENIZER
 - `audio_moonshine_transcribes_a_wav`: needs Moonshine tiny: PRAECISE_MOONSHINE_DIR
 
-## `praecise-runtime/src/decision.rs` (1)
+## `praecise-runtime/src/decision.rs` (2)
+- `the_real_nemotron_decision_model_decides` requires `NEMOTRON_DECISION_GGUF`.
 - `the_real_laya_model_decides`: needs LAYA_GGUF=<path to Laya-Q8_0.gguf>
 
 ## `praecise-runtime/tests/batch_encoder_decoder.rs` (1)
@@ -302,3 +304,31 @@ in step when a test is added or removed.
 
 ## `praecise-runtime/src/llama_backend.rs` (decide)
 - `decide_reads_option_probabilities_from_a_real_model`: needs a small instruct GGUF (`PRAECISE_TEST_DECIDE_MODEL`); run with `--features bundled-llama -- --ignored`
+
+
+## `ds4-sys/tests/metal.rs` (1)
+- `embedded_metal_dispatch` runs with `CHECK_DS4=1 scripts/check-gpu.sh metal` on macOS.
+
+## `praecise-diffusion/src/sparse3d.rs` (1)
+- `sparse_convolution_gpu` runs with `scripts/check-gpu.sh metal` or `scripts/check-gpu.sh cuda` on the corresponding device.
+
+## `praecise-moe/src/compute_wgpu.rs` (1)
+- `packed_matmul_matches_dequantized_with_tail_rows` needs the wgpu feature and a physical GPU.
+
+## `praecise-moe/tests/shards.rs` (1)
+- `benchmark_worker_count` is a synthetic release timing. See [the worker guide](distributed-experts.md).
+
+## `praecise-diffusion/src/gemma4.rs` (2)
+- `gemma4_parity_f32` and `gemma4_parity_bf16` need reference fixtures.
+
+## `praecise-diffusion/src/ltx2/pipeline.rs` (1)
+- `ltx25_checkpoint_loads_and_encodes_a_prompt` requires an LTX-2.5 checkpoint.
+
+## `praecise-runtime/src/attestation.rs` (1)
+- `ds4_stage_replay_is_deterministic` requires `PRAECISE_ERGO_GGUF` and enough memory to replay the stages.
+
+## `praecise-runtime/tests/batch_prefix_reuse.rs` (1)
+- `an_exact_extension_answers_as_a_cold_engine_does` needs a KV or hybrid test model.
+
+## `praecise-runtime/tests/batch_session_reuse.rs` (1)
+- `the_next_turn_reuses_the_checkpoint_a_session_was_resumed_from` needs a KV or hybrid test model.

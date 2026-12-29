@@ -17,6 +17,14 @@ If this is a problem for you, open an issue, and we can look into including the 
 
 See [bindgen](https://rust-lang.github.io/rust-bindgen/requirements.html) for more information.
 
+## Apple silicon in Praecise Engine
+
+Enable the `metal` feature and set `LlamaModelParams::with_n_gpu_layers`
+when loading a model. Zero keeps layers on CPU. For multimodal models,
+enable `mtmd` as well and choose projector placement with
+`MtmdContextParams::use_gpu`. See [the multimodal example](../examples/mtmd/README.md)
+and [hardware measurements](../docs/macos-acceleration.md).
+
 # Disclaimer
 
 This crate is *not safe*. There is absolutly ways to misuse the llama.cpp API provided to create UB, please create an issue if you spot one. Do not use this code for tasks where UB is not acceptable.

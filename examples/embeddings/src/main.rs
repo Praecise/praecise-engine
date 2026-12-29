@@ -36,7 +36,7 @@ struct Args {
     #[clap(short)]
     normalise: bool,
     /// Disable offloading layers to the gpu
-    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
     #[clap(long)]
     disable_gpu: bool,
 }
@@ -100,7 +100,7 @@ fn main() -> Result<()> {
         model,
         prompt,
         normalise,
-        #[cfg(any(feature = "cuda", feature = "vulkan"))]
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
         disable_gpu,
     } = Args::parse();
 
@@ -109,13 +109,13 @@ fn main() -> Result<()> {
 
     // offload all layers to the gpu
     let model_params = {
-        #[cfg(any(feature = "cuda", feature = "vulkan"))]
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
         if !disable_gpu {
             LlamaModelParams::default().with_n_gpu_layers(1000)
         } else {
-            LlamaModelParams::default()
+            LlamaModelParams::default().with_n_gpu_layers(0)
         }
-        #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
+        #[cfg(not(any(feature = "cuda", feature = "vulkan", feature = "metal")))]
         LlamaModelParams::default()
     };
 

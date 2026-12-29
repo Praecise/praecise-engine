@@ -10,6 +10,10 @@ hardware.
 Surveyed 2026-11-12 against vendor documentation, release notes and source.
 Version-specific facts are dated, because they move.
 
+On 2026-12-29, local M5 Max tests covered [Metal text and vision inference,
+diffusion attention and sparse 3D](macos-acceleration.md). A second M5 Max
+and an M6 also ran [quantized expert workers](distributed-experts.md).
+
 ## Principles
 
 1. **No vendor is the default.** A machine's accelerators are read from the
@@ -82,15 +86,15 @@ hidden behind a passing check.
 
 | Gap | What closing it takes |
 |---|---|
-| Every non-NVIDIA row is unverified | A run on the silicon, recorded in [hardware.md](hardware.md). In rough order of reach: AMD Instinct and Radeon (HIP, Vulkan), Apple M-series (Metal), Intel Arc (SYCL, OpenVINO), Ryzen AI and Core Ultra NPUs, Ascend, Snapdragon |
+| Apple still needs speculative decode verification and other vendors need device runs | A run on the silicon, recorded in [hardware.md](hardware.md). In rough order of reach: AMD Instinct and Radeon (HIP, Vulkan), Apple M-series (Metal), Intel Arc (SYCL, OpenVINO), Ryzen AI and Core Ultra NPUs, Ascend, Snapdragon |
 | Per-hardware, per-quantization dispatch tables exist only for NVIDIA | Pinned-clock sweeps on each architecture (`gfx942`, `gfx950`, `gfx1151`, Apple, Arc), as [acceleration-research.md](acceleration-research.md) describes for NVIDIA |
 | No deterministic kernel set off CPU and CUDA | An audit of reduction order per backend on its own device. HIP and MUSA compile the CUDA kernel sources but use hipBLAS and muBLAS and split by a different device, so the CUDA audit does not carry over |
-| The fork's sync with llama.cpp 1.1.0 is proved on the CPU only | The fork is synced with upstream 1.1.0 (2026-11-26), which brings Inkling 2 and Inkling 2 Mini (`inkling2`, `inkling2_loop`), rewrites the CUDA flash attention kernel and the warp primitives, and drops the fork's HIP shuffle macros. Built and tested on an x86-64 CPU: the merged tree builds in full, upstream's architecture test passes (163 of 163, `inkling2` and `inkling2_loop` among them), as do the gradient, grammar, chat and parser tests; `llama-cpp-sys-2`, `llama-cpp-2` and `praecise-diffusion` build and pass their tests against it. CUDA (nvcc 13.0, sm_121, the GB10) now builds `llama-cli` and `llama-server`, after one fix to the MMF kernel, and loads and runs Inkling 2 Mini Q8_0 with its vision projector; no other backend has been compiled. The CUDA merge beyond that is unproven on other cards: the fork's banded attention no longer rides the MMA kernel (it runs on its own kernel), and the fused group norm, the MMQ offsets and the MMF ids path were carried over by hand. Closing this takes a CUDA build and the backend comparison tests on each backend, the banded attention measured against the MMA path it lost, and the fork's patches re-validated on hardware |
+| Coverage of the current llama.cpp pin varies by device | Repeat the Metal checks on a native NVIDIA host, including speculation, numerical parity and a pinned GGUF. |
 | No hosted engines on macOS | Confinement for macOS written and tested on a Mac. Until then Apple is reached through linked Metal and CoreML, and MLX and vllm-metal are not hosted |
 | Static links for vendor-SDK backends are unproven | A build of `sycl`, `openvino`, `cann`, `musa`, `zdnn`, `webgpu`, `hexagon` and `et` on a machine with each SDK. Until then a static build leaves the vendor runtime to the final crate and a `dynamic-link` build carries it |
 | The Windows compute-accelerator device class is unchecked on an NPU | A run of `praecise-hw` on a Windows machine with an NPU |
 | Cambricon's torch device is unconfirmed from a primary source | Its `torch_mlu` package; until then Cambricon is reached through its vLLM plugin only |
-| The `silicon-coverage` workflow has not run | Its first green run. The CPU build of llama.cpp and every crate above it were built and type-checked once, on Windows x86-64 with MinGW; nothing was built on Linux, AArch64 or macOS. Until the workflow runs, `zendnn`, `kleidiai`, `metal` and the AVX-512 options are `wired`, not `built`, and the ONNX providers are compiled on that one build host only |
+| Cross-platform coverage is incomplete | Run the equivalent build and test commands on each target. Local Mac results cover the specific features above. |
 | The remote backend has not met a real provider | A run against Groq, Cerebras and SambaNova with a key. It is tested against a local server speaking the same protocol; whether each provider returns usage in a stream, and which length field each takes, is read from their client libraries and not from a response |
 | Quantum jobs simulate on NVIDIA GPUs or the CPU only, and no quantum processor is reachable | A simulation program on a simulator with an AMD path (Qiskit Aer on ROCm, `lightning.kokkos` or QuEST with HIP), run on that hardware; and, for a real device, an opted-in network route for jobs. See "Quantum" below |
 
@@ -126,7 +130,7 @@ llama.cpp (`GGML_OPENVINO`, device chosen by `GGML_OPENVINO_DEVICE`). vLLM
 has a built-in XPU platform. Xeon 6 reaches ⚠ 845 GB/s on twelve channels of
 MRDIMM-8800; AVX10.2 and APX arrive with Nova Lake and Diamond Rapids.
 
-**Apple.** M5 Max (128 GB, 614 GB/s) and M5 Ultra (512 GB, 1.2 TB/s) ship;
+**Apple.** M5 Max (32 GPU cores with 36 GB at 460 GB/s or 40 GPU cores with up to 128 GB at 614 GB/s) and M5 Ultra (512 GB, 1.2 TB/s) ship;
 M6 (32 GB, 170 GB/s) is in the Mac mini and 14-inch MacBook Pro. MLX is
 0.32.4 with a CUDA backend on Linux and RDMA over Thunderbolt 5 for
 clustering. `vllm-metal` runs vLLM's scheduler on MLX. macOS 27 adds Core AI;

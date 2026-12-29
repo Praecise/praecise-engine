@@ -26,21 +26,44 @@ pub struct OpenOptions {
     pub context_size: u32,
     /// The memory split, from the budget the node granted ds4.
     pub memory: MemoryPlan,
-    /// Run on the CUDA backend (needs the `ds4-cuda` feature); otherwise the
-    /// CPU.
+    /// Run on the CUDA backend (needs the `ds4-cuda` feature).
     pub cuda: bool,
+    /// Use native Metal. Clear both GPU switches to force CPU.
+    #[cfg(feature = "ds4-metal")]
+    pub metal: bool,
     /// CPU threads; `0` lets ds4 choose.
     pub threads: u32,
 }
 
 impl OpenOptions {
-    /// CUDA when the build has it, `memory` as planned, the default context.
+    /// Force the CPU even in a GPU build.
+    pub fn use_cpu(&mut self) {
+        self.cuda = false;
+        #[cfg(feature = "ds4-metal")]
+        {
+            self.metal = false;
+        }
+    }
+
+    /// Requested device for diagnostics.
+    #[must_use]
+    pub fn backend_name(&self) -> &'static str {
+        #[cfg(feature = "ds4-metal")]
+        if self.metal {
+            return "metal";
+        }
+        if self.cuda { "cuda" } else { "cpu" }
+    }
+
+    /// GPU when the build has it, `memory` as planned, the default context.
     #[must_use]
     pub fn new(memory: MemoryPlan) -> Self {
         Self {
             context_size: DEFAULT_CONTEXT,
             memory,
             cuda: cfg!(feature = "ds4-cuda"),
+            #[cfg(feature = "ds4-metal")]
+            metal: true,
             threads: 0,
         }
     }
@@ -138,8 +161,11 @@ pub(super) fn open_raw(
         layer_hi: range.map_or(0, |r| r.1),
     };
     let mut engine = std::ptr::null_mut();
+    let open = sys::pd4_open;
+    #[cfg(feature = "ds4-metal")]
+    let open = if options.metal { sys::pd4_open_metal } else { open };
     // SAFETY: `c_path` and `params` outlive the call; `engine` is an out slot.
-    let rc = unsafe { sys::pd4_open(c_path.as_ptr(), &raw const params, &raw mut engine) };
+    let rc = unsafe { open(c_path.as_ptr(), &raw const params, &raw mut engine) };
     if rc != 0 || engine.is_null() {
         if rc == -2 {
             FAILED_OPEN.store(true, Ordering::Relaxed);
@@ -268,6 +294,8 @@ fn options_of(spec: &ModelSpec, budget: &BackendBudget) -> OpenOptions {
         context_size: spec.context_size,
         memory: MemoryPlan::from(budget),
         cuda: spec.accelerated && cfg!(feature = "ds4-cuda"),
+        #[cfg(feature = "ds4-metal")]
+        metal: spec.accelerated,
         threads: spec.threads,
     }
 }
@@ -497,10 +525,17 @@ mod tests {
     use crate::ds4::plan::GIB;
 
     fn options() -> OpenOptions {
-        OpenOptions {
-            cuda: false,
-            ..OpenOptions::new(MemoryPlan { gpu_vram_bytes: 80 * GIB, cache_bytes: 36 * GIB + GIB / 2 })
-        }
+        let mut options = OpenOptions::new(MemoryPlan { gpu_vram_bytes: 80 * GIB, cache_bytes: 36 * GIB + GIB / 2 });
+        options.use_cpu();
+        options
+    }
+
+    #[test]
+    #[cfg(feature = "ds4-metal")]
+    fn metal_is_the_default_and_cpu_is_explicit() {
+        let opts = OpenOptions::new(MemoryPlan { gpu_vram_bytes: 80 * GIB, cache_bytes: 36 * GIB + GIB / 2 });
+        assert_eq!(opts.backend_name(), "metal");
+        assert_eq!(options().backend_name(), "cpu");
     }
 
     fn gguf(arch: &str, ds4_layout: bool) -> Vec<u8> {

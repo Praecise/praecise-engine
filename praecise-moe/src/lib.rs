@@ -22,3 +22,7 @@ pub mod quant;
 pub use compute::{BackendKind, ComputeBackend, CpuCompute, ExpertCompute, Gpus, Weight};
 pub use exec::*;
 pub use quant::{QuantError, QuantKind, QuantMatrix};
+pub mod shard;
+
+#[cfg(any(test, feature = "cuda", feature = "wgpu"))]
+mod device_cache;

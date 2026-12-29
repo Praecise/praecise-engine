@@ -82,12 +82,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut options = OpenOptions::new(memory);
     options.context_size = ctx;
-    options.cuda = !cpu && cfg!(feature = "ds4-cuda");
+    if cpu {
+        options.use_cpu();
+    }
     let t = std::time::Instant::now();
     let mut stage = Ds4Stage::open_with(&model, lo, hi, &options)?;
     let info = stage.info();
     eprintln!(
-        "OK layers {}..{} of {} hidden {} max_tokens {} embedding {} head {} (opened in {:.1} s, cuda {})",
+        "OK layers {}..{} of {} hidden {} max_tokens {} embedding {} head {} (opened in {:.1} s, backend {})",
         info.lo,
         info.hi,
         info.n_layer,
@@ -96,7 +98,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         info.has_embedding,
         info.has_head,
         t.elapsed().as_secs_f64(),
-        options.cuda
+        options.backend_name()
     );
 
     let hidden: Vec<f32> = if let Some(path) = &tokens {

@@ -13,6 +13,7 @@
     reason = "tensor and kernel math: sizes, indices and counts move between usize, i64, u32 and f32 within bounds the tensor shapes fix; a checked conversion at each site would change no value"
 )]
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -289,19 +290,27 @@ pub(crate) fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 enum TextEncoder {
     Gemma3(Gemma3Encoder),
     Gemma4(Gemma4Encoder),
+    // A one-shot render keeps only the requested hidden states. The encoder
+    // and its graph are dropped before the transformer is allocated.
+    Prepared { bos: Option<u32>, max_len: usize, states: Vec<(Vec<u32>, Vec<f32>)> },
 }
 
 impl TextEncoder {
-    fn forward(&self, tokens: &[u32], start: usize) -> Result<Vec<f32>> {
+    fn forward(&self, tokens: &[u32], start: usize) -> Result<Cow<'_, [f32]>> {
         match self {
-            Self::Gemma3(e) => e.forward(tokens, start),
-            Self::Gemma4(e) => e.forward(tokens, start),
+            Self::Gemma3(e) => e.forward(tokens, start).map(Cow::Owned),
+            Self::Gemma4(e) => e.forward(tokens, start).map(Cow::Owned),
+            Self::Prepared { max_len, states, .. } => states.iter()
+                .find(|(ids, _)| ids == tokens && start.checked_add(ids.len()) == Some(*max_len))
+                .map(|(_, values)| Cow::Borrowed(values.as_slice()))
+                .ok_or_else(|| Error::Request("prompt differs from the staged request".into())),
         }
     }
 
     /// Bytes it holds on the compute device (none when it runs on the host).
     fn device_bytes(&self) -> usize {
         match self {
+            Self::Prepared { .. } => 0,
             Self::Gemma3(e) => e.bytes(),
             Self::Gemma4(e) if e.on_host() => 0,
             Self::Gemma4(e) => e.bytes(),
@@ -311,6 +320,7 @@ impl TextEncoder {
     /// Bytes it holds in host memory.
     fn host_bytes(&self) -> usize {
         match self {
+            Self::Prepared { states, .. } => states.iter().map(|(ids, v)| (ids.len() + v.len()) * 4).sum(),
             Self::Gemma4(e) if e.on_host() => e.bytes(),
             _ => 0,
         }
@@ -319,6 +329,7 @@ impl TextEncoder {
     /// A token every prompt must begin with, when the encoder asks for one.
     fn leading_token(&self) -> Option<u32> {
         match self {
+            Self::Prepared { bos, .. } => *bos,
             Self::Gemma3(_) => None,
             Self::Gemma4(e) => e.config().bos_token_id,
         }
@@ -361,10 +372,27 @@ impl Ltx2Pipeline {
     /// On an unsupported configuration, missing weights, an unreadable
     /// tokenizer or no usable backend.
     pub fn load(files: &[PathBuf], text: &CheckpointFiles, opts: LoadOptions) -> Result<Self> {
-        Self::load_with(files, Some(text), opts)
+        Self::load_with(files, Some(text), opts, None)
     }
 
-    fn load_with(files: &[PathBuf], text: Option<&CheckpointFiles>, opts: LoadOptions) -> Result<Self> {
+    /// One-shot generation for a shared memory budget. Encode the prompt
+    /// before loading the renderer. Pass no text root for an embedded
+    /// LTX-2.5 Gemma 4 encoder. Model loading is excluded from encode time.
+    ///
+    /// # Errors
+    /// As for [Self::load_dir] and [Self::generate].
+    pub fn generate_staged(roots: &[PathBuf], text: Option<&Path>, opts: LoadOptions, req: &Ltx2Request) -> Result<Ltx2Output> {
+        let files = Self::checkpoint_files(roots)?;
+        let text = text.map(CheckpointFiles::new);
+        let mut elapsed = 0;
+        let pipeline = Self::load_with(&files, text.as_ref(), opts, Some((req, &mut elapsed)))?;
+        tracing::info!(device = pipeline.device(), weights = pipeline.resident_bytes(), "staged LTX renderer loaded");
+        let mut out = pipeline.generate(req)?;
+        out.video.timings.encode_ms += elapsed;
+        Ok(out)
+    }
+
+    fn load_with(files: &[PathBuf], text: Option<&CheckpointFiles>, opts: LoadOptions, stage: Option<(&Ltx2Request, &mut u64)>) -> Result<Self> {
         let mut checkpoint = Vec::new();
         let mut upsampler = None;
         let mut gemma4 = None;
@@ -404,6 +432,26 @@ impl Ltx2Pipeline {
                 None
             };
             (tokenizer, TextEncoder::Gemma3(Gemma3Encoder::load(text, "text_encoder", opts)?))
+        };
+        let text = if let Some((req, elapsed)) = stage {
+            let start = Instant::now();
+            let max_len = req.max_sequence_length;
+            let bos = text.leading_token();
+            let mut states = Vec::new();
+            let guided = req.video.scale > 1.0 || req.audio.scale > 1.0;
+            for prompt in std::iter::once(&req.prompt).chain(guided.then_some(&req.negative_prompt)) {
+                let ids = Self::tokenize(tokenizer.as_ref(), bos, prompt, max_len)?;
+                if ids.is_empty() {
+                    return Err(Error::Request("empty token sequence".into()));
+                }
+                let hidden = text.forward(&ids, max_len - ids.len())?.into_owned();
+                states.push((ids, hidden));
+            }
+            drop(text);
+            *elapsed = start.elapsed().as_millis() as u64;
+            TextEncoder::Prepared { bos, max_len, states }
+        } else {
+            text
         };
         Ok(Self {
             tokenizer,
@@ -445,7 +493,7 @@ impl Ltx2Pipeline {
         }
         let roots: Vec<PathBuf> = dirs.iter().filter(|d| Some(*d) != first).cloned().collect();
         let text = first.map(CheckpointFiles::new);
-        Self::load_with(&Self::checkpoint_files(&roots)?, text.as_ref(), opts)
+        Self::load_with(&Self::checkpoint_files(&roots)?, text.as_ref(), opts, None)
     }
 
     /// Bytes of the files under `dirs` that [`Self::load_sources`] places in
@@ -516,11 +564,15 @@ impl Ltx2Pipeline {
     /// The prompt's tokens as the reference tokenizes them: special tokens
     /// added, surrounding whitespace dropped, cut at `max_len`.
     fn tokens(&self, text: &str, max_len: usize) -> Result<Vec<u32>> {
-        let tok = self.tokenizer.as_ref().ok_or_else(|| Error::Tokenizer("no tokenizer/tokenizer.json beside the text encoder".into()))?;
+        Self::tokenize(self.tokenizer.as_ref(), self.text.leading_token(), text, max_len)
+    }
+
+    fn tokenize(tokenizer: Option<&tokenizers::Tokenizer>, bos: Option<u32>, text: &str, max_len: usize) -> Result<Vec<u32>> {
+        let tok = tokenizer.ok_or_else(|| Error::Tokenizer("no tokenizer/tokenizer.json beside the text encoder".into()))?;
         let enc = tok.encode(text.trim(), true).map_err(|e| Error::Tokenizer(e.to_string()))?;
         let mut ids = enc.get_ids().to_vec();
         // The Gemma 4 reference puts its begin token first when the tokenizer did not.
-        if let Some(bos) = self.text.leading_token()
+        if let Some(bos) = bos
             && ids.first() != Some(&bos)
         {
             ids.insert(0, bos);
@@ -773,6 +825,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
     use super::*;
+
+    #[test]
+    fn prepared_features_are_bound_to_tokens_and_position() {
+        let encoder = TextEncoder::Prepared {
+            bos: Some(2), max_len: 8,
+            states: vec![(vec![2, 3], vec![1.0, 2.0]), (vec![2], vec![-1.0])],
+        };
+        assert_eq!(encoder.leading_token(), Some(2));
+        assert_eq!(encoder.device_bytes(), 0);
+        assert_eq!(encoder.host_bytes(), 24);
+        assert_eq!(&*encoder.forward(&[2, 3], 6).unwrap(), &[1.0, 2.0]);
+        assert_eq!(&*encoder.forward(&[2], 7).unwrap(), &[-1.0]);
+        assert!(encoder.forward(&[2], 6).is_err());
+        assert!(encoder.forward(&[3], 7).is_err());
+    }
 
     #[test]
     fn schedule_matches_the_reference_values() {

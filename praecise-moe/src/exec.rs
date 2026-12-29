@@ -337,6 +337,16 @@ impl Projection {
     }
 }
 
+/// An immutable projection with a process-unique identity. Only the loader
+/// can bind an identity to a weight. Cloning the immutable FFN preserves it.
+pub struct ExpertProjection<'a> {
+    #[cfg_attr(not(any(feature = "cuda", feature = "wgpu")), allow(dead_code))]
+    pub(crate) key: u64,
+    pub(crate) weight: Weight<'a>,
+}
+
+static NEXT_PROJECTION: AtomicU64 = AtomicU64::new(1);
+
 /// One expert's FFN weights.
 ///
 /// Projections follow the HF `Linear.weight` convention — row-major
@@ -346,6 +356,7 @@ impl Projection {
 /// `gate`/`up`).
 #[derive(Debug, Clone)]
 pub struct ExpertFfn {
+    first_key: u64,
     /// The gate projection of a gated (SwiGLU) expert. `None` for an expert
     /// with only up and down projections and a squared-ReLU activation
     /// (Nemotron-H), which `forward` selects.
@@ -396,7 +407,10 @@ impl ExpertFfn {
             });
         }
 
+        let first_key = NEXT_PROJECTION.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(3))
+            .expect("exhausted expert identities");
         Ok(Self {
+            first_key,
             gate,
             up,
             down,
@@ -456,21 +470,34 @@ impl ExpertFfn {
     /// `Y = relu(X W_u^T)^2 W_d^T` instead.
     pub fn forward(&self, x: ArrayView2<'_, f32>, be: &dyn ExpertCompute) -> Array2<f32> {
         debug_assert_eq!(x.ncols(), self.d_model);
-        let h = match &self.gate {
+        be.expert_ffn(x, self)
+    }
+
+    pub(crate) fn projections(&self) -> (Option<ExpertProjection<'_>>, ExpertProjection<'_>, ExpertProjection<'_>) {
+        let gate = self.gate.as_ref().map(|p| ExpertProjection {
+            key: self.first_key, weight: p.as_weight(),
+        });
+        let up = ExpertProjection { key: self.first_key + 1, weight: self.up.as_weight() };
+        let down = ExpertProjection { key: self.first_key + 2, weight: self.down.as_weight() };
+        (gate, up, down)
+    }
+
+    pub(crate) fn forward_projections(&self, x: ArrayView2<'_, f32>, be: &(impl ExpertCompute + ?Sized)) -> Array2<f32> {
+        let (gate, up, down) = self.projections();
+        let h = match gate {
             Some(gate) => {
-                let mut h = be.matmul_xt(x, &gate.as_weight());
+                let mut h = be.expert_matmul(x, gate);
                 h.mapv_inplace(silu);
-                let u = be.matmul_xt(x, &self.up.as_weight());
-                h *= &u;
+                h *= &be.expert_matmul(x, up);
                 h
             }
             None => {
-                let mut h = be.matmul_xt(x, &self.up.as_weight());
+                let mut h = be.expert_matmul(x, up);
                 h.mapv_inplace(relu_squared);
                 h
             }
         };
-        be.matmul_xt(h.view(), &self.down.as_weight())
+        be.expert_matmul(h.view(), down)
     }
 }
 
@@ -703,6 +730,11 @@ pub struct GatingNetwork {
 }
 
 impl GatingNetwork {
+    /// Number of routed expert blobs plus the optional fused shared expert.
+    pub fn slot_count(&self) -> usize {
+        self.num_experts() + usize::from(self.shared_experts > 0)
+    }
+
     /// Parse a router blob: `router.weight` `[num_experts, d_model]`,
     /// optionally `router.bias` `[num_experts]` plus the
     /// [`META_ROUTED_SCALING_FACTOR`] / [`META_SHARED_EXPERTS`]

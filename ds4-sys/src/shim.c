@@ -43,11 +43,12 @@ typedef struct {
 
 int pd4_abi_version(void) { return 2; }
 
-int pd4_open(const char *model_path, const pd4_open_params *p, ds4_engine **out) {
+static int open_backend(const char *model_path, const pd4_open_params *p,
+                        ds4_engine **out, ds4_backend backend) {
     ds4_engine_options o;
     memset(&o, 0, sizeof(o));
     o.model_path = model_path;
-    o.backend = p->cuda ? DS4_BACKEND_CUDA : DS4_BACKEND_CPU;
+    o.backend = backend;
     o.mtp_draft_tokens = 1;
     o.mtp_margin = 3.0f;
     o.context_size = p->context_size;
@@ -67,7 +68,7 @@ int pd4_open(const char *model_path, const pd4_open_params *p, ds4_engine **out)
     }
     guard = &jb;
     int rc;
-    if (p->cuda && p->gpu_vram_bytes != 0) {
+    if (backend == DS4_BACKEND_CUDA && p->gpu_vram_bytes != 0) {
         ds4_gpu_config g;
         memset(&g, 0, sizeof(g));
         g.n_gpus = 1;
@@ -80,6 +81,16 @@ int pd4_open(const char *model_path, const pd4_open_params *p, ds4_engine **out)
     guard = NULL;
     return rc;
 }
+
+int pd4_open(const char *model_path, const pd4_open_params *p, ds4_engine **out) {
+    return open_backend(model_path, p, out, p->cuda ? DS4_BACKEND_CUDA : DS4_BACKEND_CPU);
+}
+
+#ifdef PD4_METAL
+int pd4_open_metal(const char *model_path, const pd4_open_params *p, ds4_engine **out) {
+    return open_backend(model_path, p, out, DS4_BACKEND_METAL);
+}
+#endif
 
 int pd4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     jmp_buf jb;

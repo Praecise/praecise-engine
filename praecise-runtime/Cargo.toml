@@ -46,6 +46,7 @@ bundled-llama = ["dep:llama-cpp-2"]
 # Link ds4 (CPU build). `ds4-cuda` adds its CUDA backend and needs nvcc.
 ds4 = ["dep:ds4-sys"]
 ds4-cuda = ["ds4", "ds4-sys/cuda"]
+ds4-metal = ["ds4", "ds4-sys/metal"]
 # Backend accelerators — only meaningful with a bundled backend, so each implies
 # `bundled-llama`.
 # `bundled-llama`. One per ggml backend, under the name

@@ -284,7 +284,7 @@ impl Backend {
         }
         let reason = match self.supports().integration {
             Integration::Linked if self == Backend::Ds4 => {
-                "the `ds4` feature is not enabled; build with it (`ds4-cuda` for the CUDA backend)"
+                "the `ds4` feature is not enabled; build with it (`ds4-cuda` for CUDA, `ds4-metal` for macOS Metal)"
             }
             Integration::Linked => {
                 "the `bundled-llama` feature is not enabled; build with it, or pass in a \

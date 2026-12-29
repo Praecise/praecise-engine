@@ -58,6 +58,17 @@ pub trait ExpertCompute: Send + Sync {
     /// `Y = X · Wᵀ`, `X: [n, in]`, `W: [out, in]` → `Y: [n, out]`.
     fn matmul_xt(&self, x: ArrayView2<'_, f32>, w: &Weight<'_>) -> Array2<f32>;
 
+    /// Immutable expert weights can stay resident between calls. Other
+    /// weights, including arbitrary ndarray views, are never cached.
+    fn expert_matmul(&self, x: ArrayView2<'_, f32>, projection: crate::exec::ExpertProjection<'_>) -> Array2<f32> {
+        self.matmul_xt(x, &projection.weight)
+    }
+
+    /// Backends can keep the intermediate FFN activations on the device.
+    fn expert_ffn(&self, x: ArrayView2<'_, f32>, ffn: &crate::exec::ExpertFfn) -> Array2<f32> {
+        ffn.forward_projections(x, self)
+    }
+
     /// A short backend tag for status/telemetry (`"cpu-avx512"`, `"cpu"`,
     /// `"cuda"`, `"wgpu"`).
     fn tag(&self) -> &'static str;
@@ -648,9 +659,9 @@ mod tests {
 
     /// A GPU machine never gets the CPU backend: without the GPU backend
     /// compiled in, selection fails with the reason.
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
     #[test]
-    fn an_nvidia_gpu_without_the_cuda_backend_is_refused() {
+    fn an_nvidia_gpu_without_a_gpu_backend_is_refused() {
         let err = ComputeBackend::select(Gpus {
             nvidia: true,
             other: false,
@@ -661,6 +672,15 @@ mod tests {
             err.contains("NVIDIA") && err.contains("`cuda` feature"),
             "{err}"
         );
+    }
+
+    #[cfg(all(feature = "wgpu", not(feature = "cuda")))]
+    #[test]
+    fn wgpu_only_build_never_selects_cpu_for_nvidia() {
+        match ComputeBackend::select(Gpus { nvidia: true, other: false }) {
+            Ok((kind, _)) => assert_eq!(kind, BackendKind::Wgpu),
+            Err(err) => assert!(err.contains("wgpu adapter"), "{err}"),
+        }
     }
 
     #[cfg(not(feature = "wgpu"))]

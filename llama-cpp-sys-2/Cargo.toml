@@ -16,6 +16,7 @@ include = [
     "wrapper_utils.h",
     "wrapper_mtmd.h",
     "build.rs",
+    "stage-graph.cmake",
     "/src",
 
     "/llama.cpp/common/**/*.h",
@@ -92,7 +93,7 @@ cc = { workspace = true, features = ["parallel"] }
 cmake = "0.1"
 find_cuda_helper = "0.2.0"
 glob = "0.3.4"
-walkdir = "2"
+walkdir = "3.1.1"
 
 [features]
 default = ["common"]

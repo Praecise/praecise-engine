@@ -8,26 +8,24 @@ the reasoning about memory, packaging and interconnect that shapes it is
 
 ## How far a claim goes
 
-Every row carries one of four words. They are not interchangeable.
+Every row carries one of five words. They are not interchangeable.
 
 | Word | Meaning |
 |---|---|
 | **verified** | Inference has run on that silicon, including speculative decode. |
+| **measured** | The specified workloads ran on the device. Speculative decode remains unverified. |
 | **built** | Compiled and linked into a binary. Nothing has run on the device. |
 | **compiled** | Type-checked against the vendor's API. It is not linked against the vendor's runtime. |
 | **wired** | The feature exists and sets the upstream switch. It has not been built here, usually because it needs the vendor's SDK. |
 
-Only NVIDIA rows are verified today. Every other row is a route that exists
-and is tested as far as it can be without the hardware; it becomes verified
-when someone runs it on the device and records the run here.
+NVIDIA has the full verification including speculative decode. Apple silicon
+has [measured text, vision and graph operations](macos-acceleration.md) and a
+[three-Mac MoE test](distributed-experts.md). The ds4 Metal check exercises a
+kernel without loading Ergo. CoreML is a build result only.
 
-The `silicon-coverage` workflow builds the routes that need no vendor SDK
-(ZenDNN, KleidiAI, Metal, the AVX-512 options) and compiles every ONNX
-provider on each change. A row moves from `wired` to `built` when that
-workflow has built it; until its first run the rows it covers stay `wired`
-([silicon-coverage.md](silicon-coverage.md)). The default CPU
-build and the crates above it have been built once by hand, on Windows
-x86-64.
+The repository's `silicon-coverage` workflow describes cross-platform build
+checks. The Mac results here came from running local checks on physical
+hardware. Reproduce them with [the Mac commands](macos-acceleration.md).
 
 ## What a machine has
 
@@ -89,7 +87,7 @@ Feature names are the same on `praecise-runtime`, `praecise-diffusion`,
 | Intel | Core Ultra NPU | `openvino` wired | OpenVINO on the NPU (`openvino`) compiled | OpenVINO GenAI |
 | Intel | Gaudi | none | none | vLLM (Gaudi plugin), SGLang, transformers |
 | Intel | Xeon | AVX-512 and AMX options wired | CPU provider | every hosted engine on its CPU path |
-| Apple | M-series GPU | `metal` wired | CoreML (`coreml`) compiled | none: runtime hosts need Linux |
+| Apple | M-series GPU | `metal` measured, `ds4-metal` dispatch measured | CoreML (`coreml`) built | none: runtime hosts need Linux |
 | Apple | Neural Engine | none | CoreML | none |
 | Qualcomm | Adreno GPU | `opencl` wired; `vulkan` wired | QNN on the GPU (`qnn`) compiled | none |
 | Qualcomm | Hexagon NPU | `hexagon` wired | QNN on HTP (`qnn`) compiled | none |

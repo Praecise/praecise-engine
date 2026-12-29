@@ -31,7 +31,7 @@ pub struct CudaCompute {
     stream: std::sync::Arc<CudaStream>,
     blas: CudaBlas,
     /// cuBLAS handle is not `Sync` for concurrent submission; serialize.
-    lock: Mutex<()>,
+    lock: Mutex<crate::device_cache::DeviceCache<cudarc::driver::CudaSlice<f32>>>,
 }
 
 // SAFETY: all device/handle access is serialized through `lock`; the raw
@@ -49,19 +49,21 @@ impl CudaCompute {
         Some(Self {
             stream,
             blas,
-            lock: Mutex::new(()),
+            lock: Mutex::new(crate::device_cache::DeviceCache::from_env()),
         })
     }
 
-    fn run(&self, x: ArrayView2<'_, f32>, w_rowmajor: &[f32], m: usize, k: usize) -> Array2<f32> {
-        let _g = self.lock.lock();
+    fn run(&self, x: ArrayView2<'_, f32>, w: &Weight<'_>, key: Option<u64>) -> Array2<f32> {
+        let mut cache = self.lock.lock();
+        let (m, k) = w.dim();
         let n = x.nrows();
         debug_assert_eq!(x.ncols(), k);
 
-        let x_contig: Vec<f32> = x.iter().copied().collect();
+        let x_contig = x.as_standard_layout();
+        let x_contig = x_contig.as_slice().expect("standard layout");
 
-        let x_dev = self.stream.clone_htod(&x_contig).expect("htod x");
-        let w_dev = self.stream.clone_htod(w_rowmajor).expect("htod w");
+        let x_dev = self.stream.clone_htod(x_contig).expect("htod x");
+        let w_dev = cache.get(key, w, |data| self.stream.clone_htod(data).expect("htod w"));
         let mut y_dev = self.stream.alloc_zeros::<f32>(n * m).expect("alloc y");
 
         // Column-major view: X row-major [n,k] == col-major [k,n];
@@ -85,7 +87,7 @@ impl CudaCompute {
         // SAFETY: buffers are sized n*k, m*k, n*m as the config requires.
         unsafe {
             self.blas
-                .gemm(cfg, &w_dev, &x_dev, &mut y_dev)
+                .gemm(cfg, w_dev.as_ref(), &x_dev, &mut y_dev)
                 .expect("cublas sgemm");
         }
 
@@ -96,17 +98,15 @@ impl CudaCompute {
 
 impl ExpertCompute for CudaCompute {
     fn matmul_xt(&self, x: ArrayView2<'_, f32>, w: &Weight<'_>) -> Array2<f32> {
-        let (m, k) = w.dim();
-        match w {
-            Weight::Dense(dw) => {
-                let contig: Vec<f32> = dw.iter().copied().collect();
-                self.run(x, &contig, m, k)
-            }
-            Weight::Quant(q) => {
-                let dense = q.dequantize();
-                self.run(x, &dense, m, k)
-            }
-        }
+        self.run(x, w, None)
+    }
+
+    fn expert_matmul(
+        &self,
+        x: ArrayView2<'_, f32>,
+        projection: crate::exec::ExpertProjection<'_>,
+    ) -> Array2<f32> {
+        self.run(x, &projection.weight, Some(projection.key))
     }
 
     fn tag(&self) -> &'static str {

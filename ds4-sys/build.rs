@@ -1,6 +1,7 @@
 //! Builds the vendored ds4 (submodule `ds4/`, plus the patches of `patches/`
 //! applied to a copy of it in `OUT_DIR`) the way its Makefile does:
-//! `make cpu` sources and `-DDS4_NO_GPU` for the CPU build; the `cuda`
+//! `make cpu` sources and `-DDS4_NO_GPU` for the CPU build. The `metal`
+//! feature builds ds4_metal.m with ARC on macOS. The `cuda`
 //! feature mirrors `make cuda-spark` (CUDA_ARCH=sm_121 by default).
 //!
 //! Environment: `DS4_CUDA_ARCH` (default `sm_121`; `native` is accepted),
@@ -19,7 +20,7 @@ const C_SOURCES: &[&str] = &[
     "ds4_ssd.c",
     "ds4_layer_pack.c",
 ];
-const CUDA_ONLY_C: &[&str] = &["ds4_engram.c"];
+const GPU_ONLY_C: &[&str] = &["ds4_engram.c"];
 const CUDA_SOURCES: &[&str] = &[
     "ds4_cuda.cu",
     "cuda/mmq/ds4_ggml_stubs.cu",
@@ -70,10 +71,9 @@ fn main() {
     }
     let native = std::env::var_os("DS4_SYS_NO_NATIVE").is_none();
     let apple = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|o| o == "macos");
-    assert!(
-        !apple,
-        "ds4-sys builds the CPU and CUDA backends; the Metal backend is not wired"
-    );
+    let metal = std::env::var_os("CARGO_FEATURE_METAL").is_some();
+    assert!(!metal || apple, "ds4 Metal requires macOS");
+    assert!(!cuda || !apple, "use the ds4 Metal backend on macOS");
 
     println!("cargo:rerun-if-changed=src/shim.c");
     println!("cargo:rerun-if-changed=build_patch.rs");
@@ -100,20 +100,41 @@ fn main() {
         .warnings(false)
         .pic(true);
     if native {
-        c.flag_if_supported("-march=native");
+        c.flag_if_supported(if apple { "-mcpu=native" } else { "-march=native" });
     }
     for f in C_SOURCES {
         c.file(ds4.join(f));
     }
-    if cuda {
-        for f in CUDA_ONLY_C {
+    if cuda || metal {
+        for f in GPU_ONLY_C {
             c.file(ds4.join(f));
         }
     } else {
         c.define("DS4_NO_GPU", None);
     }
+    if metal {
+        c.define("PD4_METAL", None);
+    }
     c.file(root.join("src/shim.c"));
     let mut objects = c.compile_intermediates();
+
+    if metal {
+        embed_shaders(&ds4);
+        let mut objc = cc::Build::new();
+        objc.include(&ds4)
+            .flag("-fobjc-arc")
+            .flag("-ffast-math")
+            .opt_level(3)
+            .warnings(false)
+            .file(ds4.join("ds4_metal.m"));
+        if native {
+            objc.flag_if_supported("-mcpu=native");
+        }
+        objects.extend(objc.compile_intermediates());
+        for framework in ["Foundation", "Metal"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+    }
 
     if cuda {
         let home = PathBuf::from(
@@ -210,7 +231,23 @@ fn main() {
     println!("cargo:rustc-link-lib=dylib=pthread");
 }
 
-/// One archive for the C and CUDA objects, so the order they are listed in
+/// The upstream loader assembles the shader library at runtime. Keep its
+/// source order but remove the dependency on the caller's working directory.
+fn embed_shaders(ds4: &Path) {
+    let mut entries = Vec::new();
+    for file in std::fs::read_dir(ds4.join("metal")).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "metal") {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let src = std::fs::read_to_string(&path).unwrap();
+            entries.push(format!("@\"metal/{name}\": @{src:?},"));
+        }
+    }
+    entries.sort();
+    std::fs::write(ds4.join("pd4_shaders.h"), entries.join("\n")).unwrap();
+}
+
+/// One archive for the C and GPU objects, so the order they are listed in
 /// never matters to the linker (they call each other).
 fn archive(out: &Path, objects: &[PathBuf]) {
     let lib = out.join("libds4.a");

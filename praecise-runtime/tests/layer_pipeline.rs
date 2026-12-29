@@ -192,7 +192,10 @@ fn assert_close(what: &str, got: &[f32], want: &[f32]) {
 #[ignore = "needs a small dense GGUF: PRAECISE_TEST_KV_MODEL"]
 fn three_processes_match_one_process() {
     let path = common::model_path();
-    let full = common::load(&path);
+    // Match stage offload. A CPU reference also changes the arithmetic
+    // and cannot isolate a split-graph regression on a GPU.
+    let full = LlamaModel::load_from_file(common::backend(), &path, &common::params())
+        .expect("load model");
     let n_layer = full.n_layer();
     let ranges = split_layers(n_layer, &[1, 1, 1]).unwrap();
     let plan = PipelinePlan {
@@ -448,4 +451,22 @@ fn remote_stage_matches_one_process() {
         n as f64 / single_secs
     );
     assert_eq!(result.text, want_text);
+
+    // An explicit top_k requests logits. Choose the sampler's exact default
+    // to change only the network response. Alternate order within the session.
+    let pairs = std::env::var("PRAECISE_PIPELINE_TEST_COMPARE")
+        .ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let mut config = config;
+    for pair in 0..pairs {
+        for compact in [pair % 2 == 0, pair % 2 != 0] {
+            config.top_k = (!compact).then_some(praecise_runtime::denoise::DEFAULT_TOP_K);
+            let start = std::time::Instant::now();
+            let reply = pipe.generate(&BatchPrompt::Raw(TEXT_B.to_string()), &config, false, None, None)
+                .expect("paired generation");
+            let elapsed = start.elapsed().as_secs_f64();
+            assert_eq!(reply.text, want_text);
+            assert_eq!(reply.output_tokens, result.output_tokens);
+            eprintln!("pair {pair} compact={compact} {:.2} tok/s", f64::from(reply.output_tokens) / elapsed);
+        }
+    }
 }

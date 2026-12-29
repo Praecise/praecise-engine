@@ -1,6 +1,6 @@
 //! The CPU build carries the stub stage functions of the patch: they refuse
 //! with a message instead of failing to link.
-#![cfg(not(feature = "cuda"))]
+#![cfg(not(any(feature = "cuda", feature = "metal")))]
 
 use std::ffi::{CStr, c_char};
 

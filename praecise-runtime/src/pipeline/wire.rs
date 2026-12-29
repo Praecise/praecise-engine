@@ -5,6 +5,10 @@ use super::PipelineError;
 /// Ticket value that addresses every request in flight.
 pub const ALL_TICKETS: u64 = u64::MAX;
 
+/// A one-row decode can request the token alone. Older peers interpret
+/// any nonzero output flag as a request for logits, which also works.
+pub(super) const GREEDY: u8 = 2;
+
 /// Hidden states for a micro-batch, travelling down the chain.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Forward {
@@ -14,7 +18,7 @@ pub struct Forward {
     pub positions: Vec<i32>,
     /// Sequence of each row.
     pub seqs: Vec<i32>,
-    /// Rows whose logits the last stage returns (0 or 1 per row).
+    /// Output flags (0 skips the row, 1 returns logits, 2 allows a greedy token).
     pub outputs: Vec<u8>,
     /// Floats per row.
     pub width: u32,
@@ -37,6 +41,13 @@ pub enum Message {
         width: u32,
         /// The logits, row-major.
         data: Vec<f32>,
+    },
+    /// A greedy decode answer with a unique, finite maximum.
+    Token {
+        /// Request answered.
+        ticket: u64,
+        /// Index into the vocabulary.
+        token: i32,
     },
     /// A stage failed a ticket (or [`ALL_TICKETS`]), upstream.
     Failure {
@@ -61,6 +72,7 @@ const T_FORWARD: u8 = 1;
 const T_LOGITS: u8 = 2;
 const T_FAILURE: u8 = 3;
 const T_TRUNCATE: u8 = 4;
+const T_TOKEN: u8 = 5;
 
 fn put_f32s(out: &mut Vec<u8>, v: &[f32]) {
     out.reserve(v.len() * 4);
@@ -98,6 +110,11 @@ impl Message {
                 out.extend_from_slice(&rows.to_le_bytes());
                 out.extend_from_slice(&width.to_le_bytes());
                 put_f32s(&mut out, data);
+            }
+            Message::Token { ticket, token } => {
+                out.push(T_TOKEN);
+                out.extend_from_slice(&ticket.to_le_bytes());
+                out.extend_from_slice(&token.to_le_bytes());
             }
             Message::Failure { ticket, stage, reason } => {
                 out.push(T_FAILURE);
@@ -145,6 +162,7 @@ impl Message {
                 let reason = String::from_utf8_lossy(r.take(bytes.len() - r.at)?).into_owned();
                 Message::Failure { ticket, stage, reason }
             }
+            T_TOKEN => Message::Token { ticket: r.u64()?, token: r.i32()? },
             T_TRUNCATE => Message::Truncate { seq: r.i32()?, from_pos: r.i32()? },
             t => return Err(proto(&format!("unknown message type {t}"))),
         };

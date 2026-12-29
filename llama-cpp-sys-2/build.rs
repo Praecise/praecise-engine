@@ -812,6 +812,11 @@ fn main() {
     // Build with Cmake
 
     let mut config = Config::new(&llama_src);
+    println!("cargo:rerun-if-changed=stage-graph.cmake");
+    config.define(
+        "CMAKE_PROJECT_llama.cpp_INCLUDE",
+        Path::new(&manifest_dir).join("stage-graph.cmake"),
+    );
 
     // Would require extra source files to pointlessly
     // be included in what's uploaded to and downloaded from

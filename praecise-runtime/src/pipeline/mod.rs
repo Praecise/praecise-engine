@@ -20,6 +20,7 @@
 //! request in flight with [`PipelineError::StageFailed`] naming that stage; nothing is
 //! retried elsewhere.
 
+pub mod placement;
 pub mod transport;
 pub mod wire;
 

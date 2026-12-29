@@ -95,6 +95,13 @@ unsafe extern "C" {
         out: *mut *mut ds4_engine,
     ) -> c_int;
 
+    #[cfg(feature = "metal")]
+    pub fn pd4_open_metal(
+        model_path: *const c_char,
+        params: *const pd4_open_params,
+        out: *mut *mut ds4_engine,
+    ) -> c_int;
+
     pub fn ds4_engine_close(e: *mut ds4_engine);
     pub fn ds4_engine_is_ergo(e: *mut ds4_engine) -> bool;
     pub fn ds4_session_free(s: *mut ds4_session);

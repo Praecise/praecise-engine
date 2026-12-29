@@ -149,7 +149,13 @@ impl Backend {
                     .into_owned();
                 let raw = unsafe { sys::ggml_backend_dev_init(dev, ptr::null()) };
                 if raw.is_null() {
-                    return Err(Error::GpuRequired(format!("GPU device {name} failed to initialise")));
+                    let label = if name.is_empty() { "unnamed GPU" } else { &name };
+                    let hint = if cfg!(target_os = "macos") {
+                        ". Check Metal device access from this process"
+                    } else {
+                        ""
+                    };
+                    return Err(Error::GpuRequired(format!("{label} failed to initialise{hint}")));
                 }
                 return Ok(Self { raw, name, gpu: true });
             }
@@ -304,8 +310,23 @@ mod backend_tests {
                 let x = g.input(sys::GGML_TYPE_F32, &[k, n]);
                 let y = g.linear(w, x);
                 g.finish(&[y]).unwrap();
-                g.set_f32(x, &vec![0.01; (k * n) as usize]);
+                // Initialise both operands outside the timed region. The old
+                // benchmark read uninitialised weights and never checked Y.
+                let count = (k * m) as usize;
+                match ty {
+                    sys::GGML_TYPE_F32 => g.set_f32(w, &vec![0.125; count]),
+                    sys::GGML_TYPE_F16 => g.set_f16(w, &vec![0.125; count]),
+                    sys::GGML_TYPE_BF16 => {
+                        let data = vec![half::bf16::from_f32(0.125); count];
+                        // SAFETY: exactly k*m elements of the declared input type.
+                        unsafe { sys::ggml_backend_tensor_set(w.0, data.as_ptr().cast(), 0, count * 2) };
+                    }
+                    _ => unreachable!(),
+                }
+                g.set_f32(x, &vec![0.0625; (k * n) as usize]);
                 g.compute().unwrap();
+                let expected = k as f32 / 128.0;
+                assert!(g.read_f32(y).iter().all(|v| (v - expected).abs() <= 0.01 * expected));
                 let runs = 3;
                 let t = std::time::Instant::now();
                 for _ in 0..runs {

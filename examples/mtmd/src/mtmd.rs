@@ -52,7 +52,7 @@ pub struct MtmdCliParams {
     #[arg(short = 't', long = "threads", value_name = "N", default_value = "4")]
     pub n_threads: i32,
     /// Number of tokens to process in a batch during eval chunks
-    #[arg(long = "batch-size", value_name = "b", default_value = "1")]
+    #[arg(long = "batch-size", value_name = "b", default_value = "512", value_parser = clap::value_parser!(i32).range(1..))]
     pub batch_size: i32,
     /// Maximum number of tokens in context
     #[arg(long = "n-tokens", value_name = "N", default_value = "4096")]
@@ -292,10 +292,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = LlamaBackend::init()?;
 
     // Setup model parameters
-    let mut model_params = LlamaModelParams::default();
-    if !params.no_gpu {
-        model_params = model_params.with_n_gpu_layers(1_000_000); // Use all layers on GPU
-    }
+    let model_params = LlamaModelParams::default()
+        .with_n_gpu_layers(if params.no_gpu { 0 } else { 1_000_000 });
 
     // Load model
     let model = LlamaModel::load_from_file(&backend, &params.model_path, &model_params)?;

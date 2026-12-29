@@ -149,25 +149,33 @@ pub fn conv3(g: &mut Graph, x: Tn, idx: ConvIndex, w: Tn, b: Option<Tn>) -> Tn {
     // Append the zero row missing neighbours point at.
     let table = g.pad_end(x, 0, 1);
     let per = (GATHER_BUDGET / (27 * c as usize * 4)).max(1) as i64;
-    let mut out: Option<Tn> = None;
-    let mut from = 0i64;
-    while from < idx.n {
-        let n = per.min(idx.n - from);
-        let ids = g.view_1d(idx.ids, n * 27, (from * 27) as usize);
-        let cols = g.get_rows(table, ids);
-        let cols = g.reshape(cols, &[27 * c, n]);
-        let y = g.linear(w, cols);
-        out = Some(match out {
-            None => y,
-            Some(prev) => g.concat(prev, y, 1),
-        });
-        from += n;
-    }
-    let y = out.expect("a convolution over no voxels");
+    let y = convolve_chunks(g, table, idx, w, per);
     match b {
         Some(b) => g.add(y, b),
         None => y,
     }
+}
+
+// A left fold recopies the entire prefix for every chunk. Pair adjacent
+// chunks instead so each output column is copied at most ceil(log2(chunks))
+// times. Graph traversal still visits the gathers in voxel order.
+fn convolve_chunks(g: &mut Graph, table: Tn, idx: ConvIndex, w: Tn, per: i64) -> Tn {
+    let c = table.ne(0);
+    let mut parts = Vec::new();
+    for from in (0..idx.n).step_by(per as usize) {
+        let n = per.min(idx.n - from);
+        let ids = g.view_1d(idx.ids, n * 27, (from * 27) as usize);
+        let cols = g.get_rows(table, ids);
+        let cols = g.reshape(cols, &[27 * c, n]);
+        parts.push(g.linear(w, cols));
+    }
+    while parts.len() > 1 {
+        parts = parts.chunks(2).map(|pair| match pair {
+            [a, b] => g.concat(*a, *b, 1),
+            _ => pair[0],
+        }).collect();
+    }
+    parts.pop().expect("a convolution over no voxels")
 }
 
 /// Row-major `[C_out, C_in, 3, 3, 3]` kernel (dense convolution layout)
@@ -189,6 +197,58 @@ pub fn kernel_from_dense(w: &[f32], c_out: usize, c_in: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::ggml::{Backend, Device};
+    use llama_cpp_sys_2::GGML_TYPE_F32;
+
+    fn check_convolution(device: Device) {
+        let backend = Backend::select_device(device, 2).unwrap();
+        if matches!(device, Device::Auto) {
+            assert!(backend.is_gpu(), "a GPU is required for this check");
+        }
+        let voxels = Voxels::new((0..17).map(|z| [0, 0, z]).collect(), 17);
+        let mut g = Graph::new(&backend).unwrap();
+        let x = g.input(GGML_TYPE_F32, &[32, 17]);
+        let w = g.input(GGML_TYPE_F32, &[32 * 27, 4]);
+        let idx = ConvIndex::declare(&mut g, &voxels);
+        let full = conv3(&mut g, x, idx, w, None);
+        let table = g.pad_end(x, 0, 1);
+        // Five chunks, with a one-voxel tail.
+        let chunked = convolve_chunks(&mut g, table, idx, w, 4);
+        g.finish(&[full, chunked]).unwrap();
+        idx.set(&g, &voxels);
+        let data: Vec<f32> = (0..17 * 32).map(|i| (i / 32 + i % 32 + 1) as f32).collect();
+        let mut weights = vec![0.0; 4 * 27 * 32];
+        for channel in 0..4 {
+            for (offset, scale) in [(12, -1.0), (13, 2.0), (14, 3.0)] {
+                weights[(channel * 27 + offset) * 32 + channel] = scale;
+            }
+        }
+        g.set_f32(x, &data);
+        g.set_f32(w, &weights);
+        g.compute().unwrap();
+        for tensor in [full, chunked] {
+            for (i, value) in g.read_f32(tensor).iter().enumerate() {
+                let (z, channel) = (i / 4, i % 4);
+                let centre = (z + channel + 1) as f32;
+                let left = if z == 0 { 0.0 } else { centre - 1.0 };
+                let right = if z == 16 { 0.0 } else { centre + 1.0 };
+                assert_eq!(*value, 2.0 * centre - left + 3.0 * right, "element {i}");
+            }
+        }
+        eprintln!("sparse convolution passed on {}", backend.name());
+    }
+
+    #[test]
+    fn sparse_convolution_cpu() {
+        check_convolution(Device::Cpu);
+    }
+
+    #[test]
+    #[ignore = "requires a usable GPU"]
+    fn sparse_convolution_gpu() {
+        check_convolution(Device::Auto);
+    }
 
     #[test]
     fn neighbours_point_at_the_zero_row_when_absent() {

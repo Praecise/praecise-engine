@@ -36,8 +36,13 @@ impl Default for DriverOptions {
 /// Logits rows returned for one ticket, in the order of the rows asked for.
 pub type LogitsRows = Vec<Vec<f32>>;
 
+enum Answer {
+    Rows(LogitsRows),
+    Token(LlamaToken),
+}
+
 enum Upstream {
-    Logits { ticket: u64, rows: LogitsRows },
+    Answer { ticket: u64, answer: Answer },
     Failure { ticket: u64, stage: usize, reason: String },
     Closed(String),
 }
@@ -57,7 +62,7 @@ pub struct Pipeline<'m> {
     closer: LinkCloser,
     next_ticket: u64,
     pending: BTreeSet<u64>,
-    done: HashMap<u64, Result<LogitsRows, (usize, String)>>,
+    done: HashMap<u64, Result<Answer, (usize, String)>>,
     failed: Option<(usize, String)>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
@@ -127,7 +132,10 @@ impl<'m> Pipeline<'m> {
                     Ok(Message::Logits { ticket, rows, width, data }) => {
                         let w = width as usize;
                         let rows = (0..rows as usize).map(|r| data[r * w..(r + 1) * w].to_vec()).collect();
-                        Upstream::Logits { ticket, rows }
+                        Upstream::Answer { ticket, answer: Answer::Rows(rows) }
+                    }
+                    Ok(Message::Token { ticket, token }) => {
+                        Upstream::Answer { ticket, answer: Answer::Token(LlamaToken(token)) }
                     }
                     Ok(Message::Failure { ticket, stage, reason }) => Upstream::Failure { ticket, stage: stage as usize, reason },
                     Ok(_) => Upstream::Closed("stage 1 sent an unexpected message".into()),
@@ -181,6 +189,11 @@ impl<'m> Pipeline<'m> {
     ///
     /// An earlier stage failure, an oversized micro-batch, or a local engine error.
     pub fn submit(&mut self, seq: i32, start_pos: i32, tokens: &[LlamaToken], outputs: &[bool]) -> Result<u64, PipelineError> {
+        let flags = outputs.iter().copied().map(u8::from).collect();
+        self.submit_flags(seq, start_pos, tokens, flags)
+    }
+
+    fn submit_flags(&mut self, seq: i32, start_pos: i32, tokens: &[LlamaToken], outputs: Vec<u8>) -> Result<u64, PipelineError> {
         if let Some(e) = self.failure() {
             return Err(e);
         }
@@ -212,7 +225,7 @@ impl<'m> Pipeline<'m> {
             ticket,
             positions,
             seqs: vec![seq; rows],
-            outputs: outputs.iter().map(|o| u8::from(*o)).collect(),
+            outputs,
             width: self.n_embd as u32,
             hidden,
         });
@@ -253,9 +266,9 @@ impl<'m> Pipeline<'m> {
             Err(mpsc::RecvTimeoutError::Disconnected) => Upstream::Closed("link to stage 1 is closed".into()),
         };
         match item {
-            Upstream::Logits { ticket, rows } => {
+            Upstream::Answer { ticket, answer } => {
                 if self.pending.remove(&ticket) {
-                    self.done.insert(ticket, Ok(rows));
+                    self.done.insert(ticket, Ok(answer));
                 }
             }
             Upstream::Failure { ticket, stage, reason } if ticket != ALL_TICKETS => {
@@ -296,6 +309,13 @@ impl<'m> Pipeline<'m> {
     /// The failure of the stage that failed this ticket or the whole chain, or
     /// [`PipelineError::Timeout`] when the chain stops answering.
     pub fn wait(&mut self, ticket: u64) -> Result<LogitsRows, PipelineError> {
+        match self.wait_answer(ticket)? {
+            Answer::Rows(rows) => Ok(rows),
+            Answer::Token(_) => Err(PipelineError::Protocol("expected logits, received a token".into())),
+        }
+    }
+
+    fn wait_answer(&mut self, ticket: u64) -> Result<Answer, PipelineError> {
         loop {
             if let Some(r) = self.done.remove(&ticket) {
                 return r.map_err(|(stage, reason)| PipelineError::StageFailed { stage, reason });
@@ -389,6 +409,8 @@ impl<'m> Pipeline<'m> {
         let mut logits = self.prefill(SEQ, 0, &tokens, self.max_rows)?;
 
         let n_vocab = self.model.n_vocab();
+        let greedy = plain_greedy(config);
+        let mut selected = None;
         let mut sampler = crate::sampling::build_sampler_chain(config, n_vocab);
         let mut stream = crate::stream::StopStream::new(config.stop.clone())
             .reading(format.as_ref())
@@ -398,14 +420,17 @@ impl<'m> Pipeline<'m> {
         let mut eos = false;
         let decode_started = Instant::now();
         loop {
-            let mut candidates = LlamaTokenDataArray::from_iter(
-                logits.iter().enumerate().map(|(i, l)| LlamaTokenData::new(LlamaToken(i as i32), *l, 0.0)),
-                false,
-            );
-            candidates.apply_sampler(&sampler);
-            let token = candidates
-                .selected_token()
-                .ok_or_else(|| PipelineError::Engine("the sampler selected no token".into()))?;
+            let token = if let Some(token) = selected.take() {
+                token
+            } else {
+                let mut candidates = LlamaTokenDataArray::from_iter(
+                    logits.iter().enumerate().map(|(i, l)| LlamaTokenData::new(LlamaToken(i as i32), *l, 0.0)),
+                    false,
+                );
+                candidates.apply_sampler(&sampler);
+                candidates.selected_token()
+                    .ok_or_else(|| PipelineError::Engine("the sampler selected no token".into()))?
+            };
             sampler.accept(token);
             if self.model.is_eog_token(token) {
                 eos = true;
@@ -423,7 +448,19 @@ impl<'m> Pipeline<'m> {
                 break;
             }
             let pos = (tokens.len() + output_tokens as usize - 1) as i32;
-            logits = self.step(SEQ, pos, token)?;
+            if greedy {
+                let ticket = self.submit_flags(SEQ, pos, &[token], vec![super::wire::GREEDY])?;
+                match self.wait_answer(ticket)? {
+                    Answer::Token(t) if (0..n_vocab).contains(&t.0) => selected = Some(t),
+                    Answer::Token(_) => return Err(PipelineError::Protocol("token outside vocabulary".into())),
+                    Answer::Rows(mut rows) if rows.len() == 1 && rows[0].len() == n_vocab as usize => {
+                        logits = rows.pop().expect("checked one row");
+                    }
+                    Answer::Rows(_) => return Err(PipelineError::Protocol("invalid decode logits shape".into())),
+                }
+            } else {
+                logits = self.step(SEQ, pos, token)?;
+            }
         }
         let reply = stream.close(token_tx).map_err(|e| PipelineError::Engine(format!("reading the reply: {e}")))?;
         let stop_reason = if eos {
@@ -471,4 +508,34 @@ impl Drop for Pipeline<'_> {
             let _ = t.join();
         }
     }
+}
+
+/// Only plain greedy generation can skip returning the score vector.
+fn plain_greedy(c: &crate::config::GenerationConfig) -> bool {
+    c.temperature == 0.0
+        && c.repeat_penalty == 1.0
+        && c.frequency_penalty == 0.0
+        && c.presence_penalty == 0.0
+        && c.top_k.is_none()
+        && c.min_p.is_none()
+        && (0.0..=1.0).contains(&c.top_p)
+        && c.response_format.is_none()
+        && c.draft_n.is_none()
+        && c.commitment_k.is_none()
+}
+
+#[test]
+fn compact_decode_preserves_sampler_controls() {
+    let mut c = crate::config::GenerationConfig {
+        temperature: 0.0, repeat_penalty: 1.0, ..Default::default()
+    };
+    assert!(plain_greedy(&c));
+    c.frequency_penalty = 0.25;
+    assert!(!plain_greedy(&c));
+    c.frequency_penalty = 0.0;
+    c.commitment_k = Some(5);
+    assert!(!plain_greedy(&c));
+    c.commitment_k = None;
+    c.temperature = 0.5;
+    assert!(!plain_greedy(&c));
 }
