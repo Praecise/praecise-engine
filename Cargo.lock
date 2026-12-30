@@ -3322,6 +3322,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "praecise-cluster"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "llama-cpp-2",
+ "praecise-diffusion",
+ "praecise-remote",
+ "praecise-runtime",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sysinfo 0.40.5",
+ "thiserror",
+]
+
+[[package]]
 name = "praecise-codec"
 version = "0.3.0"
 dependencies = [

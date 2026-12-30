@@ -136,7 +136,7 @@ boundary. `DecideConfig::deterministic()` requires a weights identity and fails 
 
 Set: `evals/decide/decide-eval-v1.json`, 152 questions we wrote (80 choice, 48 yes/no, 24 score).
 Models: Gemma 4 E2B, E4B and 12B instruct, Q4_K_M GGUF (sha256 equal to the Hugging Face file id).
-Host: server3, CPU only, 8 threads, shared with other work (load average about 15), so times are
+A shared CPU host used eight threads under concurrent load, so times are
 pessimistic and noisy; compare ratios within one model, not absolute speeds. Each question is one
 request, temperature 1.0, context 2048. E2B and E4B ran all 152 questions. 12B ran 51 (every third
 group of five questions on one message), because a full run was estimated at over 10 hours here;
@@ -206,7 +206,7 @@ Hardware: GB10 DGX Spark (driver 580.178.04, CUDA 13.0), llama.cpp b88457d, all 
 
 Generate-and-parse: greedy, 2.7 generated tokens per decision, 0 unparsed replies. Accuracy is identical for all four methods (33 of 38). Rotation removes the order flips (5.3 to 0.0) and moves one question from choice to yes/no; on the position-sensitive pairs gold-first accuracy is 100 percent with a fixed order and 75 percent with rotation, gold-last 0 percent in all. Nearly every answer is in the top confidence bin (mean confidence 0.9999 against accuracy 0.868), so the model is over-confident, as the Gemma 4 CPU models were. Cost of all rotations: 2.2x the fixed order.
 
-Shared state (15 questions on 5 messages): one request per message against separate requests, fixed order: 20.5 against 11.1 decisions/s (input tokens 1998 to 1254, 930 reused), same argmax everywhere; all rotations 5.8 against 5.2 decisions/s. Against the Gemma 4 CPU numbers (server3, loaded, 8 threads) the GPU is about 34 times faster per decision in fixed order than E4B (0.082 s against 2.81 s) at comparable accuracy (E4B 92.8 on 152 questions; different model and subset, not a like-for-like comparison).
+Shared state (15 questions on 5 messages): one request per message against separate requests, fixed order: 20.5 against 11.1 decisions/s (input tokens 1998 to 1254, 930 reused), same argmax everywhere; all rotations 5.8 against 5.2 decisions/s. Against the Gemma 4 CPU numbers (shared host, eight threads) the GPU is about 34 times faster per decision in fixed order than E4B (0.082 s against 2.81 s) at comparable accuracy (E4B 92.8 on 152 questions; different model and subset, not a like-for-like comparison).
 
 ## Calibration, abstain and the option-subset ensemble
 

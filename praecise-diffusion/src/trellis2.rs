@@ -329,6 +329,12 @@ impl Trellis2 {
         })
     }
 
+    /// Name of the selected compute device.
+    #[must_use]
+    pub fn device(&self) -> &str {
+        self.backend.name()
+    }
+
     /// Device bytes of all weights.
     #[must_use]
     pub fn resident_bytes(&self) -> usize {

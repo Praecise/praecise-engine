@@ -5,7 +5,10 @@ Run a whole job on a larger NVIDIA host if it can hold the model and the Mac
 cannot. This avoids paying for a network round trip in every dependent block.
 An OpenAI-compatible text endpoint can use the existing allowlisted
 `praecise-remote` client. That client does not transfer model shards or run
-diffusion jobs. A separate application must explicitly dispatch such jobs.
+diffusion jobs. [Praecise Cluster](../praecise-cluster/README.md) handles
+whole jobs, explicit KV handoffs, expert router calls and Wan stage placement
+over supervised pipes. [Cross-backend measurements](cluster-results.md)
+show when the cost of a handoff exceeds the benefit.
 
 ## Choosing a split
 
@@ -16,8 +19,7 @@ diffusion jobs. A separate application must explicitly dispatch such jobs.
 | Larger model or KV footprint | Contiguous layer ranges on supported graphs | Hidden rows at stage boundaries and a final reply |
 | More experts than one host can hold | A router and resident expert workers | Assigned weights once, then selected activations and weighted partial sums |
 
-The tests below used two 36 GB M5 Max Studios and a 16 GB M6 mini running
-macOS 27.3.1. The memory limits are per machine. Each OS, cache, working
+The tests below used Metal workers with different memory capacities. The memory limits are per machine. Each OS, cache, working
 buffer and replicated tensor consumes part of that machine's allocation.
 
 ## Expert parallelism
@@ -34,7 +36,7 @@ The CLI rejects them.
 
 Build both executables on the controller and install the matching
 `praecise-experts` binary in the remote SSH user's PATH on each worker.
-The worker uses CPU, wgpu (Metal on this Mac), or CUDA as requested. It refuses
+The worker uses CPU, wgpu (Metal on macOS), or CUDA as requested. It refuses
 an unavailable backend. Use the same engine revision on each machine.
 
 ```sh
@@ -150,8 +152,8 @@ worker to 0 in the plan to keep it local.
 ```json
 [
   {"device":"wgpu","budget":536870912,"device_cache_bytes":805306368},
-  {"ssh":"second-mac","device":"wgpu","budget":536870912,"device_cache_bytes":805306368},
-  {"ssh":"third-mac","device":"wgpu","budget":536870912,"device_cache_bytes":805306368}
+  {"ssh":"peer-a","device":"wgpu","budget":536870912,"device_cache_bytes":805306368},
+  {"ssh":"peer-b","device":"wgpu","budget":536870912,"device_cache_bytes":805306368}
 ]
 ```
 
@@ -164,14 +166,14 @@ fixed 2,048-float row, so these are warm-cache numbers. Five warmups preceded
 50 measured round trips over the JSONL CLI including routing, worker calls
 and reduction. Weights, worker startup and reference math were outside the
 timing interval. Splits used round-robin placement and kept the shared expert
-on the first Studio.
+on the first worker.
 
 | Placement | Median ms | p95 ms | Maximum relative L2 error |
 |---|---:|---:|---:|
-| One Studio, CPU | 13.694 | 14.010 | 4.60e-7 |
-| One Studio, packed GPU | 4.286 | 4.735 | 3.03e-7 |
-| Two Studios, packed GPUs | 15.682 | 19.231 | 2.99e-7 |
-| Two Studios and mini, packed GPUs | 19.490 | 26.725 | 3.01e-7 |
+| One worker, CPU | 13.694 | 14.010 | 4.60e-7 |
+| One worker, packed GPU | 4.286 | 4.735 | 3.03e-7 |
+| Two workers, packed GPUs | 15.682 | 19.231 | 2.99e-7 |
+| Three workers, packed GPUs | 19.490 | 26.725 | 3.01e-7 |
 
 These are the final pass after builds finished. During a concurrent build
 the local GPU p95 reached 214 ms. The two remote 8 KiB SSH echo medians
@@ -213,10 +215,10 @@ cost 528384 bytes per decoded token. At the example link rate the result is
 4428 µs including RTT and excluding framing. The estimate uses full logits. For a compact greedy
 step use 4 × width + 4 payload bytes before framing.
 
-### End-to-end split across two Studios
+### End-to-end split across two workers
 
 A 24-block MiniCPM5 1B Q4_K_M GGUF tagged `llama` ran with 12 blocks per
-Studio. Each host had the same file locally and loaded its assigned range.
+worker. Each host had the same file locally and loaded its assigned range.
 The test used 512 context positions, eight-row micro-batches and 99 requested
 GPU layers. Prefill and 32 decode steps gave the same greedy tokens and
 zero maximum absolute logit difference against an unsplit Metal reference.
@@ -252,7 +254,7 @@ fixture requires a private channel. Never expose its listener to the LAN.
 cargo test --locked --release -p praecise-runtime --features metal --test layer_pipeline --no-run
 PRAECISE_TEST_KV_MODEL="$GGUF" PRAECISE_TEST_GPU_LAYERS=99 \
   "$TEST_BIN" three_processes_match_one_process --ignored --nocapture
-python3 scripts/check-stage-ssh.py second-mac "$TEST_BIN" "$GGUF" \
+python3 scripts/check-stage-ssh.py peer-a "$TEST_BIN" "$GGUF" \
   "$REMOTE_TEST" "$REMOTE_GGUF" --tokens 32 --pairs 4
 ```
 

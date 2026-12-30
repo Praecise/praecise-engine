@@ -1,0 +1,29 @@
+[package]
+name = "praecise-cluster"
+version = "0.3.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Placement and resident inference workers for local and SSH-connected devices"
+
+[dependencies]
+anyhow = { workspace = true }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.11"
+hex = "0.4"
+praecise-remote = { path = "../praecise-remote" }
+praecise-runtime = { path = "../praecise-runtime" }
+praecise-diffusion = { path = "../praecise-diffusion", optional = true }
+llama-cpp-2 = { path = "../llama-cpp-2", optional = true }
+ring = "0.17"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+
+[features]
+default = []
+native = ["dep:llama-cpp-2", "dep:praecise-diffusion", "praecise-runtime/bundled-llama", "praecise-runtime/mtmd"]
+metal = ["native", "praecise-runtime/metal", "praecise-diffusion/metal"]
+cuda = ["native", "praecise-runtime/cuda", "praecise-diffusion/cuda"]
+
+[lints]
+workspace = true

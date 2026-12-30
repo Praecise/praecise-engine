@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Added [Praecise Cluster](praecise-cluster/README.md) with resident Metal,
+  CUDA and CPU workers, admission quotes, explicit remote consent, streaming
+  failure records, signed stage receipts and optional container execution.
+- Added GGUF KV handoffs, independently resident Wan video stages and a
+  [cross-backend benchmark](docs/cluster-results.md).
+
 - Added [Apple silicon and CUDA checks](docs/macos-acceleration.md), a
   [model registration check and measured decode sweep](docs/frontier-acceleration.md)
   and [distributed expert and layer tests](docs/distributed-experts.md).

@@ -5,8 +5,9 @@ other services have loaded. Measure one host first. Use [the Mac guide](macos-ac
 for hardware, build versions, model hashes and the CUDA source experiment.
 Use [distributed inference](distributed-experts.md) for whole jobs, contiguous
 layers and routed expert weights. The results here are from 29 December 2026 on
-a 36 GB M5 Max with 32 GPU cores. All speeds are measurements of the specific
-workloads below.
+an Apple silicon reference device. All speeds apply to the specific workloads below.
+For later Metal and CUDA comparisons, see [cluster results](cluster-results.md)
+and the [worker setup guide](../praecise-cluster/README.md).
 
 ## Pick an execution path
 
@@ -18,7 +19,7 @@ workloads below.
 | Images, video, diffusion and 3D | ggml Metal | ggml CUDA | Attention, linear, sparse convolution and a two-layer video transformer on Metal |
 | Time series, ASR, vision encoders, detection and segmentation | ONNX Core ML | ONNX TensorRT then CUDA | Static forecast fixture with ONNX CPU fallback disabled |
 | Generative speech and TTS | GGUF audio path with Metal where supported | GGUF audio path with CUDA where supported | Voice selection, mono decoder and audio flush integrated. Full voice checkpoints still need listening and latency tests |
-| Routed expert FFNs | Packed wgpu on Metal | wgpu or CUDA worker | One real routed MoE layer across three Macs. CUDA 12 and 13 expert builds type-checked |
+| Routed expert FFNs | Packed wgpu on Metal | wgpu or CUDA worker | One real routed MoE layer across three workers. CUDA 12 and 13 expert builds type-checked |
 
 A Metal build can execute supported graphs locally. CUDA libraries, TensorRT,
 NCCL and NVIDIA hardware instructions require a suitable NVIDIA worker. The

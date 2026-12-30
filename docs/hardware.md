@@ -1,5 +1,10 @@
 # Hardware support
 
+For a controller that can run on a Mac and dispatch jobs to Linux CUDA
+workers, see [Praecise Cluster](../praecise-cluster/README.md).
+[Cross-backend measurements](cluster-results.md) cover local and remote
+inference, concurrency, KV transfer and a small Wan pipeline.
+
 Praecise Engine runs on any vendor's silicon, not one. This page is the
 record of what is supported on each, by which route, and how far each claim
 has been proved. The plan behind it is [silicon-coverage.md](silicon-coverage.md);

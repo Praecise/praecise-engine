@@ -10,9 +10,9 @@ hardware.
 Surveyed 2026-11-12 against vendor documentation, release notes and source.
 Version-specific facts are dated, because they move.
 
-On 2026-12-29, local M5 Max tests covered [Metal text and vision inference,
-diffusion attention and sparse 3D](macos-acceleration.md). A second M5 Max
-and an M6 also ran [quantized expert workers](distributed-experts.md).
+On 2026-12-29, local Apple silicon tests covered [Metal text and vision inference,
+diffusion attention and sparse 3D](macos-acceleration.md). Other Metal hosts
+also ran [quantized expert workers](distributed-experts.md).
 The [follow-up measurements](frontier-acceleration.md) include decoder
 concurrency, packed embeddings, Wan and FLUX timestep preparation, and a
 Core ML forecast fixture with ONNX Runtime CPU fallback disabled.

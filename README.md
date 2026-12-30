@@ -46,15 +46,30 @@ compiled for Apple GPUs. Use `cuda` on an NVIDIA machine for native CUDA.
 
 Use the [model and acceleration guide](docs/frontier-acceleration.md) to
 check model registrations, tune decode under a latency budget and benchmark
-diffusion, video, embeddings and forecasting. On a 36 GB M5 Max, 16 simultaneous
+diffusion, video, embeddings and forecasting. On Apple silicon, 16 simultaneous
 MiniCPM5 1B continuations reached 2,867 aggregate tokens/s on a fixed prompt.
 A single continuation reached 378 tokens/s in that sweep. For additional
 image and video checks, run `CHECK_VIDEO=1 scripts/check-gpu.sh metal bench`.
 
-For distributed workloads, start with [expert and layer placement](docs/distributed-experts.md).
+## Route across Metal, CUDA and CPU
+
+[Praecise Cluster](praecise-cluster/README.md) runs locally and can send
+approved requests to persistent CUDA workers over SSH. Ask for a quote
+before dispatch, pin worker identities and cap time, cost and transfer size.
+Run Metal natively on macOS. A Linux CUDA worker can run natively or in a
+network-isolated container.
+
+In the [cross-backend tests](docs/cluster-results.md), both directions of
+a MiniCPM5 KV handoff produced the same 16 greedy tokens as local inference.
+Two concurrent long-prompt requests used both workers, reaching **1.93×**
+the throughput of the faster single worker over six pairs. A sequential
+mixed workload ran 5.2% slower than the local control. Wan can place text
+encoding, denoising and video decoding independently.
+
+For weight distribution, see [expert and layer placement](docs/distributed-experts.md).
 The expert controller can split the weights and computation of a MiniCPM5
-MoE layer over authenticated SSH connections. The measured three-Mac run
-trades latency for capacity. A separate two-Studio layer split ran MiniCPM5
+MoE layer over authenticated SSH connections. The measured three-worker run
+trades latency for capacity. A separate two-worker layer split ran MiniCPM5
 1B end to end. Sending a token for plain greedy decode doubled median
 throughput on that link, from 18.3 to 36.8 tokens/s. One Mac was faster
 for this small model.
@@ -106,7 +121,7 @@ lives in that backend's adapter.
 
 ## What this layer is for, measured
 
-Decode is memory-bandwidth-bound. On a DGX Spark (GB10) it already runs at
+Decode is memory-bandwidth-bound. The published GB10 comparison estimates
 **~80% of the 273 GB/s peak** — the highest fraction of peak of any comparable
 machine (M4 Max 58%, M3 Ultra 44%). See
 [docs/gb10-bandwidth-ceiling.md](docs/gb10-bandwidth-ceiling.md).
@@ -159,8 +174,8 @@ the other.
 - **One budget manager.** `praecise_host::BudgetManager` splits the node's
   memory into resident weights, KV, headroom and expert cache.
 - **A ds4 backend** for mixture-of-experts models streamed from SSD, through
-  `ds4-sys` ([docs/ds4-backend.md](docs/ds4-backend.md)). Measured on one
-  DGX Spark with the 368 GB Ergo file: long-prompt prefill 30-40 and decode about
+  `ds4-sys` ([docs/ds4-backend.md](docs/ds4-backend.md)). In a single-host
+  test with the 368 GB Ergo file, long-prompt prefill reached 30–40 and decode about
   0.65-1.4 tokens/s (a short prompt prefills at 4.29 tokens/s, which is
   start-up cost, not the long-prompt rate); a planted word was retrieved at 32,768
   and 65,536 tokens of context, served at 65,536. Decode near 1 token/s is

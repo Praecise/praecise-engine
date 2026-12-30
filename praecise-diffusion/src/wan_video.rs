@@ -76,34 +76,7 @@ impl Wan22 {
     /// # Errors
     /// Configuration, weight or backend failures, each named.
     pub fn load(files: &CheckpointFiles, opts: LoadOptions) -> Result<Self> {
-        let index = files.json("model_index.json")?;
-        let class = index.get("_class_name").and_then(Value::as_str).unwrap_or_default();
-        if class != "WanPipeline" {
-            return Err(Error::Config(format!("pipeline class {class:?} is not WanPipeline")));
-        }
-        let two_expert = index.get("transformer_2").and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| !v.is_null()))
-            || index.get("boundary_ratio").is_some_and(|v| !v.is_null());
-        if two_expert {
-            return Err(Error::Config("two-expert checkpoints are not supported".into()));
-        }
-        if index.get("expand_timesteps").and_then(Value::as_bool) != Some(true) {
-            return Err(Error::Config("only per-token timestep checkpoints (expand_timesteps) are supported".into()));
-        }
-        let cfg: WanDitConfig = parse(files.json("transformer/config.json")?, "transformer config")?;
-        cfg.validate()?;
-        let te_cfg: Umt5Config = parse(files.json("text_encoder/config.json")?, "text encoder config")?;
-        te_cfg.validate()?;
-        let vae_cfg: WanVaeConfig = parse(files.json("vae/config.json")?, "vae config")?;
-        vae_cfg.validate()?;
-        if vae_cfg.z_dim != cfg.in_channels || cfg.in_channels != cfg.out_channels || te_cfg.d_model != cfg.text_dim {
-            return Err(Error::Config("transformer, text encoder and autoencoder widths disagree".into()));
-        }
-        let sched: UniPcConfig = parse(files.json("scheduler/scheduler_config.json")?, "scheduler config")?;
-        sched.validate()?;
-        if !sched.use_flow_sigmas || sched.use_karras_sigmas || sched.use_dynamic_shifting || sched.shift_terminal.is_some() || sched.final_sigmas_type != "zero" {
-            return Err(Error::Config("only shifted flow sigmas ending at zero are supported".into()));
-        }
-
+        let (cfg, te_cfg, vae_cfg, sched) = layout(files)?;
         let backend = opts.backend()?;
         tracing::info!(backend = backend.name(), gpu = backend.is_gpu(), "video backend selected");
         let exact = opts.precision == Precision::F32;
@@ -225,44 +198,9 @@ impl Wan22 {
     /// latent frame's time position for the rotary embedding. Guidance runs
     /// when two contexts are given. Returns the transformer evaluations.
     #[allow(clippy::too_many_arguments)]
-    fn denoise(&self, contexts: &[Vec<f32>], latents: &mut Vec<f32>, (lt, lh, lw): (usize, usize, usize), positions: &[usize], held: usize, steps: u32, guidance: f32, mut trace: Option<&mut Vec<Vec<f32>>>) -> Result<u32> {
-        let (rows, cols) = (lh / 2, lw / 2);
-        let n = lt * rows * cols;
-        let time_tokens = if held > 0 { n } else { 1 };
-        let (cos, sin) = self.cfg.rotary_tables_at(positions, rows, cols);
-        // Both contexts are padded to TEXT_TOKENS. They differ only in
-        // values, so sequential guidance passes can share one allocation.
-        let mut g = Graph::new(&self.backend)?;
-        let io = wan_dit::build(&mut g, &self.cfg, &self.tf, &self.pe, lt as i64, n as i64, TEXT_TOKENS as i64, time_tokens as i64, self.exact);
-        g.finish(&[io.out])?;
-        let (sigmas, timesteps) = flow_sigmas_schedule(steps as usize, self.sched.flow_shift, self.sched.num_train_timesteps);
-        let mut sampler = UniPc::new(sigmas);
-        let mut evaluations = 0u32;
-        let clean = held * rows * cols;
-        for &t in &timesteps {
-            let t = t as f32;
-            let time = wan_dit::patch_times(time_tokens, clean, t);
-            let patches = wan_dit::patchify(&self.cfg, latents, lt, lh, lw);
-            let mut preds = Vec::with_capacity(contexts.len());
-            for ctx in contexts {
-                g.set_f32(io.patches, &patches);
-                g.set_f32(io.time, &time);
-                g.set_f32(io.context, ctx);
-                g.set_f32(io.cos, &cos);
-                g.set_f32(io.sin, &sin);
-                g.compute()?;
-                evaluations += 1;
-                preds.push(wan_dit::unpatchify(&self.cfg, &g.read_f32(io.out), lt, lh, lw));
-            }
-            let mut v = crate::video::combine_predictions(preds, guidance);
-            zero_frames(&mut v, held, lt, lh * lw);
-            *latents = sampler.step(&v, latents)?;
-            if let Some(trace) = trace.as_deref_mut() {
-                trace.push(v);
-                trace.push(latents.clone());
-            }
-        }
-        Ok(evaluations)
+    fn denoise(&self, contexts: &[Vec<f32>], latents: &mut Vec<f32>, (lt, lh, lw): (usize, usize, usize), positions: &[usize], held: usize, steps: u32, guidance: f32, trace: Option<&mut Vec<Vec<f32>>>) -> Result<u32> {
+        denoise_parts(&self.backend, &self.cfg, &self.tf, &self.pe, &self.sched, self.exact, contexts,
+            latents, (lt, lh, lw), positions, held, steps, guidance, trace)
     }
 }
 
@@ -394,4 +332,350 @@ mod tests {
         assert_eq!(lat[20], 1.0);
         assert_eq!(lat[8], 1.0);
     }
+}
+
+fn layout(
+    files: &CheckpointFiles,
+) -> Result<(WanDitConfig, Umt5Config, WanVaeConfig, UniPcConfig)> {
+    let index = files.json("model_index.json")?;
+    let class = index
+        .get("_class_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if class != "WanPipeline" {
+        return Err(Error::Config(format!(
+            "pipeline class {class:?} is not WanPipeline"
+        )));
+    }
+    let two_expert = index
+        .get("transformer_2")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|v| !v.is_null()))
+        || index.get("boundary_ratio").is_some_and(|v| !v.is_null());
+    if two_expert {
+        return Err(Error::Config(
+            "two-expert checkpoints are not supported".into(),
+        ));
+    }
+    if index.get("expand_timesteps").and_then(Value::as_bool) != Some(true) {
+        return Err(Error::Config(
+            "only per-token timestep checkpoints (expand_timesteps) are supported".into(),
+        ));
+    }
+    let cfg: WanDitConfig = parse(files.json("transformer/config.json")?, "transformer config")?;
+    cfg.validate()?;
+    let te_cfg: Umt5Config = parse(
+        files.json("text_encoder/config.json")?,
+        "text encoder config",
+    )?;
+    te_cfg.validate()?;
+    let vae_cfg: WanVaeConfig = parse(files.json("vae/config.json")?, "vae config")?;
+    vae_cfg.validate()?;
+    if vae_cfg.z_dim != cfg.in_channels
+        || cfg.in_channels != cfg.out_channels
+        || te_cfg.d_model != cfg.text_dim
+    {
+        return Err(Error::Config(
+            "transformer, text encoder and autoencoder widths disagree".into(),
+        ));
+    }
+    let sched: UniPcConfig = parse(
+        files.json("scheduler/scheduler_config.json")?,
+        "scheduler config",
+    )?;
+    sched.validate()?;
+    if !sched.use_flow_sigmas
+        || sched.use_karras_sigmas
+        || sched.use_dynamic_shifting
+        || sched.shift_terminal.is_some()
+        || sched.final_sigmas_type != "zero"
+    {
+        return Err(Error::Config(
+            "only shifted flow sigmas ending at zero are supported".into(),
+        ));
+    }
+
+    Ok((cfg, te_cfg, vae_cfg, sched))
+}
+
+// One sampler for both whole and partitioned generation.
+#[allow(clippy::too_many_arguments)]
+fn denoise_parts(
+    backend: &Backend,
+    cfg: &WanDitConfig,
+    tf: &Weights,
+    pe: &Weights,
+    sched: &UniPcConfig,
+    exact: bool,
+    contexts: &[Vec<f32>],
+    latents: &mut Vec<f32>,
+    (lt, lh, lw): (usize, usize, usize),
+    positions: &[usize],
+    held: usize,
+    steps: u32,
+    guidance: f32,
+    mut trace: Option<&mut Vec<Vec<f32>>>,
+) -> Result<u32> {
+    let (rows, cols) = (lh / 2, lw / 2);
+    let n = lt * rows * cols;
+    let time_tokens = if held > 0 { n } else { 1 };
+    let (cos, sin) = cfg.rotary_tables_at(positions, rows, cols);
+    // Both contexts are padded to TEXT_TOKENS. They differ only in
+    // values, so sequential guidance passes can share one allocation.
+    let mut g = Graph::new(backend)?;
+    let io = wan_dit::build(
+        &mut g,
+        cfg,
+        tf,
+        pe,
+        lt as i64,
+        n as i64,
+        TEXT_TOKENS as i64,
+        time_tokens as i64,
+        exact,
+    );
+    g.finish(&[io.out])?;
+    let (sigmas, timesteps) =
+        flow_sigmas_schedule(steps as usize, sched.flow_shift, sched.num_train_timesteps);
+    let mut sampler = UniPc::new(sigmas);
+    let mut evaluations = 0u32;
+    let clean = held * rows * cols;
+    for &t in &timesteps {
+        let t = t as f32;
+        let time = wan_dit::patch_times(time_tokens, clean, t);
+        let patches = wan_dit::patchify(cfg, latents, lt, lh, lw);
+        let mut preds = Vec::with_capacity(contexts.len());
+        for ctx in contexts {
+            g.set_f32(io.patches, &patches);
+            g.set_f32(io.time, &time);
+            g.set_f32(io.context, ctx);
+            g.set_f32(io.cos, &cos);
+            g.set_f32(io.sin, &sin);
+            g.compute()?;
+            evaluations += 1;
+            preds.push(wan_dit::unpatchify(cfg, &g.read_f32(io.out), lt, lh, lw));
+        }
+        let mut v = crate::video::combine_predictions(preds, guidance);
+        zero_frames(&mut v, held, lt, lh * lw);
+        *latents = sampler.step(&v, latents)?;
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.push(v);
+            trace.push(latents.clone());
+        }
+    }
+    Ok(evaluations)
+}
+
+/// Independently resident parts of the text-to-video path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WanRole {
+    /// UMT5 prompt states.
+    Text,
+    /// Entire transformer and scheduler loop.
+    Denoiser,
+    /// Causal VAE and frame conversion.
+    Decoder,
+}
+
+/// A single Wan stage. Only its own weight files are opened.
+pub struct WanPartition {
+    role: WanRole,
+    backend: Backend,
+    cfg: WanDitConfig,
+    te_cfg: Umt5Config,
+    vae_cfg: WanVaeConfig,
+    sched: UniPcConfig,
+    weights: Weights,
+    patch: Option<Weights>,
+    tokenizer: Option<tokenizers::Tokenizer>,
+    exact: bool,
+}
+
+impl std::fmt::Debug for WanPartition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WanPartition")
+            .field("role", &self.role)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WanPartition {
+    /// Load one part. All config files must describe the same checkpoint.
+    ///
+    /// # Errors
+    /// Invalid metadata, missing weights or backend failure.
+    pub fn load(files: &CheckpointFiles, opts: LoadOptions, role: WanRole) -> Result<Self> {
+        let (cfg, te_cfg, vae_cfg, sched) = layout(files)?;
+        let backend = opts.backend()?;
+        let wt = opts.precision.wtype();
+        let exact = opts.precision == Precision::F32;
+        let mut tokenizer = None;
+        let mut patch = None;
+        let weights = match role {
+            WanRole::Text => {
+                let st = SafeTensors::open(&files.weights("text_encoder")?)?;
+                tokenizer = Some(
+                    tokenizers::Tokenizer::from_file(files.root.join("tokenizer/tokenizer.json"))
+                        .map_err(|e| Error::Tokenizer(e.to_string()))?,
+                );
+                Weights::load(&backend, &st, &te_cfg.weight_specs(wt))?
+            }
+            WanRole::Denoiser => {
+                let st = SafeTensors::open(&files.weights("transformer")?)?;
+                patch = Some(Weights::from_host(&backend, &cfg.patch_weights(&st)?)?);
+                Weights::load(&backend, &st, &cfg.weight_specs(wt))?
+            }
+            WanRole::Decoder => {
+                let st = SafeTensors::open(&files.weights("vae")?)?;
+                Weights::from_host(&backend, &vae_cfg.host_tensors(&st, exact)?)?
+            }
+        };
+        Ok(Self {
+            role,
+            backend,
+            cfg,
+            te_cfg,
+            vae_cfg,
+            sched,
+            weights,
+            patch,
+            tokenizer,
+            exact,
+        })
+    }
+
+    /// The selected backend.
+    #[must_use]
+    pub fn device(&self) -> &str {
+        self.backend.name()
+    }
+
+    /// Weights resident on this worker.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.weights.bytes() + self.patch.as_ref().map_or(0, Weights::bytes)
+    }
+
+    /// Encode, denoise or decode according to the loaded partition. Boundaries
+    /// carry dense little-endian f32 values, and the final output is MP4.
+    ///
+    /// # Errors
+    /// Shape, input, device or codec errors.
+    pub fn run(&self, req: &VideoRequest, bytes: &[u8]) -> Result<Vec<u8>> {
+        Cosmos3::check(req)?;
+        if req.image.is_some() || !req.guidance_scale.is_finite() {
+            return Err(Error::Request(
+                "partitioned Wan expects text conditioning and finite guidance".into(),
+            ));
+        }
+        let shape = grid(req);
+        let (lt, lh, lw) = shape;
+        let size = [lt, lh, lw, self.cfg.in_channels as usize]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .filter(|&n| n <= 128 * 1024 * 1024)
+            .ok_or_else(|| Error::Request("latent grid exceeds transfer limit".into()))?;
+        let guided = req.guidance_scale > 1.;
+        match self.role {
+            WanRole::Text => {
+                if !bytes.is_empty() {
+                    return Err(Error::Request("unexpected input to Wan text stage".into()));
+                }
+                let tokenizer = self
+                    .tokenizer
+                    .as_ref()
+                    .ok_or_else(|| Error::Config("missing tokenizer".into()))?;
+                let mut out = Vec::new();
+                for text in [
+                    req.prompt.as_str(),
+                    req.negative_prompt.as_deref().unwrap_or_default(),
+                ]
+                .into_iter()
+                .take(1 + usize::from(guided))
+                {
+                    let ids = tokens(tokenizer, text)?;
+                    if ids.is_empty() {
+                        return Err(Error::Request("empty token sequence".into()));
+                    }
+                    let states = text_states(&self.backend, &self.te_cfg, &self.weights, &ids)?;
+                    out.extend(states.into_iter().flat_map(f32::to_le_bytes));
+                }
+                Ok(out)
+            }
+            WanRole::Denoiser => {
+                let width = TEXT_TOKENS * self.cfg.text_dim as usize;
+                let data = boundary(bytes, width * (1 + usize::from(guided)))?;
+                let contexts = data
+                    .chunks_exact(width)
+                    .map(<[f32]>::to_vec)
+                    .collect::<Vec<_>>();
+                let mut latents = schedule::gaussian(req.seed, size);
+                let patch = self
+                    .patch
+                    .as_ref()
+                    .ok_or_else(|| Error::Config("missing patch projection".into()))?;
+                denoise_parts(
+                    &self.backend,
+                    &self.cfg,
+                    &self.weights,
+                    patch,
+                    &self.sched,
+                    self.exact,
+                    &contexts,
+                    &mut latents,
+                    shape,
+                    &(0..lt).collect::<Vec<_>>(),
+                    0,
+                    req.steps,
+                    req.guidance_scale,
+                    None,
+                )?;
+                Ok(latents.into_iter().flat_map(f32::to_le_bytes).collect())
+            }
+            WanRole::Decoder => {
+                let latents = boundary(bytes, size)?;
+                let px = wan::decode(&self.backend, &self.vae_cfg, &self.weights, &latents, shape)?;
+                let (rgb, frames) = to_rgb8(&px, req.width as usize, req.height as usize);
+                Video {
+                    width: req.width,
+                    height: req.height,
+                    frames: frames as u32,
+                    fps: req.fps,
+                    rgb,
+                    seed: req.seed,
+                    evaluations: req.steps.saturating_mul(1 + u32::from(guided)),
+                    timings: Timings {
+                        encode_ms: 0,
+                        denoise_ms: 0,
+                        decode_ms: 0,
+                    },
+                }
+                .mp4(None)
+            }
+        }
+    }
+}
+
+fn boundary(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
+    if n.checked_mul(4) != Some(bytes.len()) {
+        return Err(Error::Request("Wan boundary shape mismatch".into()));
+    }
+    bytes
+        .chunks_exact(4)
+        .map(|b| {
+            let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            if v.is_finite() {
+                Ok(v)
+            } else {
+                Err(Error::Request("nonfinite Wan boundary".into()))
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn wan_boundary_checks_size_and_values() {
+    assert_eq!(boundary(&3.25f32.to_le_bytes(), 1).unwrap(), [3.25]);
+    assert!(boundary(&[0; 5], 1).is_err());
+    assert!(boundary(&f32::NAN.to_le_bytes(), 1).is_err());
 }

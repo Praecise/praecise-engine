@@ -36,8 +36,8 @@ cargo build --locked --release -p praecise-moe --bin praecise-experts --features
   exchanges hidden rows at boundaries. Expert placement can generate
   traffic inside every routed layer.
 
-The [three-Mac experiment](../docs/distributed-experts.md#measurement-on-29-december-2026)
+The [three-worker experiment](../docs/distributed-experts.md#measurement-on-29-december-2026)
 measured one MiniCPM5 layer. Median latency was 4.286 ms locally on the GPU
-and 19.490 ms across three Macs. The distributed case increased available
+and 19.490 ms across three workers. The distributed case increased available
 capacity. Measure the actual link, batch size, routing skew and cache hit
 rate before spreading a latency-sensitive workload across it.

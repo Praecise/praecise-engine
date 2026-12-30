@@ -6,6 +6,7 @@ members = [
   "praecise-ffi",
   "praecise-host",
   "praecise-remote",
+  "praecise-cluster",
   "praecise-diffusion",
   "praecise-codec",
   "praecise-onnx",

@@ -43,23 +43,23 @@ when a cache exists: measure before building prefetch.
    useful. Sources: Petals https://arxiv.org/abs/2312.08361; Parallax
    https://arxiv.org/html/2509.26182v1; Shard https://github.com/leyten/shard/wiki
 
-Not planned: cross-node expert parallelism (needs datacentre fabric),
-Pre-gated MoE, SwapMoE, QTIP/AQLM kernels for now.
+[Cross-node expert parallelism](distributed-experts.md) has been tested
+on one exported layer. Pre-gated MoE, SwapMoE and QTIP/AQLM kernels
+remain outside the current plan.
 
 Unverified: GPUDirect Storage on GB10, independent 2-bit MoE expert quality
 comparisons.
 
 ## Research directions
 
-Research, not measured here: every item below comes from papers and docs, with
-the authors' own numbers; none was run on our hardware. Full notes with links:
-engine-breakthroughs-research (owner handoff folder).
+External results come from the linked papers and documentation.
+Local experiments are identified separately.
 
 2. **Hardware-aware auto-placement and quant choice.** Built, not measured on
    target devices (docs/hardware-probe.md). Probe-driven: memory, SSD and link
    are measured, not read from tables.
-   Acceptance: predicted vs measured tokens per second on the Spark and
-   server3, no out-of-memory. Sources: llama.cpp auto-fit
+   Acceptance: predicted vs measured tokens per second on reference GPU and
+   CPU workers, no out-of-memory. Sources: llama.cpp auto-fit
    https://github.com/ggml-org/llama.cpp/pull/16653; llmfit
    https://docs.rs/crate/llmfit/0.9.7; Petals https://arxiv.org/abs/2312.08361.
 3. **Verifiable inference.** Prototype built, not measured
@@ -85,10 +85,11 @@ engine-breakthroughs-research (owner handoff folder).
    on a small MoE at equal size. Sources: HOBBIT
    https://arxiv.org/abs/2411.01433; MxMoE https://arxiv.org/abs/2505.05799;
    GEMQ https://arxiv.org/pdf/2605.23078.
-6. **Disaggregated prefill/decode with KV transfer.** Research, not measured.
-   Verdict: research only; with a layer pipeline KV already stays per stage.
+6. **Disaggregated prefill/decode with KV transfer.** [Bidirectional Metal and
+   CUDA handoffs](cluster-results.md) passed on a small GGUF model.
+   Layer pipelines retain their own per-stage KV.
    Chunked pipelined prefill across stages is a separate small prototype.
-   Acceptance: ship a 4K-token KV to server3 and compare with local recompute;
+   Acceptance: ship a 4K-token KV to a CPU worker and compare with local recompute;
    2-stage chunked prefill vs sequential. Sources: Prefill-as-a-Service
    https://arxiv.org/abs/2604.15039; PDD https://arxiv.org/pdf/2609.13161;
    Dynamo

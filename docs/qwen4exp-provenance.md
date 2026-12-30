@@ -92,9 +92,8 @@ blocks stay resident on an SM and more memory requests are in flight to hide
 each other's latency. Decode is bandwidth-bound, so latency hiding is what
 helps. That belongs to us and should survive the rebase.
 
-⚠ Its author identity differs from the repository's convention of
-`Hilal Agil <hilaal@gmail.com>` for both author and committer.
-Worth fixing while rebasing, since the history is being rewritten anyway.
+The historical patch used a different identity. Follow the repository's
+configured author and committer convention for new work.
 
 ## The general rule
 

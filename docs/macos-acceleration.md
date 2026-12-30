@@ -2,15 +2,14 @@
 
 Use Metal for local model inference and wgpu for the independent expert
 workers. Choose native CUDA for NVIDIA systems. [The distributed guide](distributed-experts.md)
-covers the two-host decoder and the three-Mac expert test. The [CUDA source
+covers the two-host decoder and the three-worker expert test. The [CUDA source
 experiment](#cuda-source-experiment) demonstrates a smaller port to Apple GPUs.
 The [model and acceleration guide](frontier-acceleration.md) adds the
 concurrency sweep, engine-level measurements and diffusion and video tests.
 
 ## Measured on 29 December 2026
 
-The test host was a 32-core M5 Max Mac Studio with 36 GB of unified memory,
-running macOS 27.3.1. The release builds used Rust 1.101.0, CMake 4.5.2,
+The reference host used Apple silicon and macOS 27. The release builds used Rust 1.101.0, CMake 4.5.2,
 [Praecise llama.cpp at 0b00955ce](https://github.com/Praecise/llama.cpp/commit/0b00955ce17f85ca7ebc6467388a6b74845260e4)
 and [ds4's Ergo branch at c980180](https://github.com/antirez/ds4/commit/c980180a044d720ca3188ed25d21c7306e40553d).
 The Rust build also applies the [stage graph fix](../llama-cpp-sys-2/stage-graph.cmake).
@@ -50,7 +49,7 @@ GGML_METAL_TENSOR_DISABLE=1 "$bench" -m "$GGUF" -ngl 99 -p 512 -n 128 -t 6 -r 5 
 
 Prefill benefits most here. Decode is sensitive to competing work, and an
 earlier run on the prior pin showed almost no decode difference. Larger
-architectures need separate measurements. The [paired two-Mac test](distributed-experts.md#layer-parallelism)
+architectures need separate measurements. The [paired two-worker test](distributed-experts.md#layer-parallelism)
 measures actual Praecise generation with a split model.
 
 ### Vision, diffusion and 3D
@@ -67,10 +66,10 @@ measures actual Praecise generation with a split model.
 - The CoreML provider built successfully. Model placement on the Neural Engine,
   full FLUX and LTX generations and end-to-end TRELLIS.2 still need validation.
 
-## What fits on this Mac Studio
+## Estimating what fits in unified memory
 
 Apple [specifies 460 GB/s for the 32-core M5 Max and 614 GB/s for the 40-core configuration](https://support.apple.com/en-euro/128107).
-This machine has 36 GB shared by macOS, the CPU and the GPU. A model reading
+Budget for macOS, the CPU and the GPU in one pool. A model reading
 10 GB of weights per generated token has a **46 token/s bandwidth ceiling**
 on the 32-core part, before accounting for KV traffic and other work.
 Active parameters affect bytes read. Total weights, activation peaks, caches,
@@ -107,7 +106,7 @@ at 1, 32 and 512 rows and a diffusion attention workload. Compare warm medians o
 multiple invocations, with the same power state. On an NVIDIA host use
 `scripts/check-gpu.sh cuda bench`. DS4 is optional via `ds4-metal` on macOS and
 `CHECK_DS4=1` for its model-free test. The default Ergo plan requires at least
-47.5 GiB and is excluded from this Mac's trials.
+47.5 GiB and was excluded from these trials.
 
 Example runs with local files follow. Keep each LTX directory limited to a single compatible set of files.
 The CLI now accepts an embedded LTX-2.5 tokenizer without a separate `--text` directory.
@@ -165,8 +164,8 @@ nvcc -O3 -std=c++17 experiments/sparse3d.cu -o target/nvidia-check && target/nvi
 ```
 
 The host reference and [mvcc 248c67f](https://github.com/doximity/mvcc/commit/248c67f8fe639c011702025bcb08a843e31e5d54)
-both matched all 68 values. `MVCC_VERBOSE=1 target/mvcc-check` reported the
-Apple M5 Max, Metal 4 and a compiled sparse pipeline. This macOS 27 run was
+both matched all 68 values. `MVCC_VERBOSE=1 target/mvcc-check` reported an
+Apple GPU, Metal 4 and a compiled sparse pipeline. This macOS 27 run was
 outside mvcc's stated macOS 26 validation range. CuMetal and native nvcc were
 not tested.
 This fixture tests source portability. It does not replace the ggml convolution
