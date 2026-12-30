@@ -12,6 +12,15 @@ network socket. It runs as a child of the gateway.
 | How to tokenize, load weights and execute the graph on CPU, Metal or CUDA | Praecise Engine |
 | Which people may view approved model summaries | The site's management console |
 
+## Choose the controller
+
+The instructions below use [Cluster Community](../praecise-cluster/README.md).
+The separate commercial advisor speaks the same version 1 protocol for
+single-turn text. Its operator policy can further narrow a gateway request.
+Keep the plan and policy together. If a managed deployment refuses a request,
+investigate the scope or capacity instead of falling back to a controller
+without that policy. See [the edition guide](editions.md).
+
 ## Connect
 
 Build the [controller and workers](../praecise-cluster/README.md#build).
