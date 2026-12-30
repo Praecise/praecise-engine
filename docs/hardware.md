@@ -5,9 +5,8 @@ workers, see [Praecise Cluster](../praecise-cluster/README.md).
 [Cross-backend measurements](cluster-results.md) cover local and remote
 inference, concurrency, KV transfer and a small Wan pipeline.
 
-Praecise Engine runs on any vendor's silicon, not one. This page is the
-record of what is supported on each, by which route, and how far each claim
-has been proved. The plan behind it is [silicon-coverage.md](silicon-coverage.md);
+This page records which routes are available for each hardware family
+and what has been tested on a device. The plan behind it is [silicon-coverage.md](silicon-coverage.md);
 the reasoning about memory, packaging and interconnect that shapes it is
 [foundations.md](foundations.md).
 
@@ -23,8 +22,9 @@ Every row carries one of five words. They are not interchangeable.
 | **compiled** | Type-checked against the vendor's API. It is not linked against the vendor's runtime. |
 | **wired** | The feature exists and sets the upstream switch. It has not been built here, usually because it needs the vendor's SDK. |
 
-Earlier NVIDIA verification included speculative decoding. The current
-pin still needs a fresh NVIDIA run. On Apple silicon we measured [text,
+Earlier NVIDIA verification included speculative decoding. A later
+[remote CUDA run](cluster-results.md) covered whole GGUF jobs and KV
+handoffs. Speculative decoding on the current pin still needs a fresh run. On Apple silicon we measured [text,
 vision and graph operations](macos-acceleration.md) and [distributed expert
 execution](distributed-experts.md). The ds4 Metal check exercises a kernel
 without loading Ergo. The [Core ML forecast test](../praecise-onnx/README.md)

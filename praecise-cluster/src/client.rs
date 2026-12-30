@@ -104,6 +104,17 @@ pub struct Economics {
     pub kv_bytes_per_token: Option<u32>,
 }
 
+/// How to rank workers that already meet the request's constraints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuePreference {
+    /// Minimize predicted completion time, including outstanding reservations.
+    #[default]
+    EstimatedFinish,
+    /// Use a free slot before queuing on a busy one in the same preference class.
+    IdleFirst,
+}
+
 /// Constraints are applied before any request bytes are sent. The price
 /// ceiling applies to the estimate. Runtime and network deadlines are enforced
 /// separately. Remote trust is pinned to each operator-supplied key.
@@ -118,6 +129,13 @@ pub struct Policy {
     pub prompt_tokens: Option<u32>,
     pub retry_once: bool,
     pub prefer_cost: bool,
+    /// Defaults to estimated finish. Idle-first is useful for deep queues.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<QueuePreference>,
+    /// Opt in to a signed peer competing with queued local short work.
+    /// Sets a minimum time advantage in addition to the plan's floor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_spill_margin_ms: Option<u32>,
     /// Optional narrower trust boundary, including on retries.
     pub allowed_nodes: Option<Vec<String>>,
 }
@@ -139,6 +157,8 @@ pub struct Quote {
 pub struct Telemetry {
     pub node: String,
     pub pending: u32,
+    /// Sum of service estimates for outstanding stages including active work.
+    pub queued_ms: f64,
     pub warm: bool,
     pub healthy: bool,
     pub available_bytes: Option<u64>,
@@ -410,7 +430,7 @@ fn smooth(rate: Option<f64>, v: f64) -> f64 {
     rate.map_or(v, |old| old * 0.75 + v * 0.25)
 }
 type Candidate = (
-    (bool, u64, f64),
+    (u8, u64, bool, f64),
     usize,
     f64,
     f64,
@@ -529,6 +549,7 @@ impl Cluster {
             .map(|(n, s)| Telemetry {
                 node: n.name.clone(),
                 pending: s.pending,
+                queued_ms: s.queued_ms,
                 warm: s.warm,
                 healthy: s.healthy(),
                 available_bytes: s
@@ -718,19 +739,37 @@ impl Cluster {
                 {
                     continue;
                 }
-                let score = ttl
-                    + if remote {
-                        f64::from(self.plan.spill_margin_ms)
-                    } else {
-                        0.
-                    };
+                let mut score = ttl;
+                if remote {
+                    let mut margin = self.plan.spill_margin_ms;
+                    if short && !req.policy.prefer_cost {
+                        margin = margin.max(req.policy.busy_spill_margin_ms.unwrap_or(0));
+                    }
+                    score += f64::from(margin);
+                }
+                // Keep an idle local slot first for short requests. A signed
+                // peer can compete with *queued* local work only on opt-in.
+                let priority = if !short || req.policy.prefer_cost {
+                    0
+                } else if req.policy.busy_spill_margin_ms.is_none() {
+                    u8::from(remote)
+                } else if remote {
+                    if n.public_key.is_some() { 1 } else { 2 }
+                } else {
+                    u8::from(s.pending != 0)
+                };
                 let key = (
-                    short && remote && !req.policy.prefer_cost,
+                    priority,
                     if req.policy.prefer_cost {
                         price.unwrap_or(u64::MAX)
                     } else {
                         0
                     },
+                    // A queued local short job must still beat a peer when
+                    // the measured advantage falls below the requested floor.
+                    req.policy.queue == Some(QueuePreference::IdleFirst)
+                        && !(short && req.policy.busy_spill_margin_ms.is_some())
+                        && s.pending > 0,
                     score,
                 );
                 if best.as_ref().is_none_or(|(prev, ..)| key < *prev) {
@@ -847,7 +886,7 @@ impl Cluster {
         let attempt = Instant::now();
         let challenge = receipt::nonce()?;
         let (quote, path) = self.plan_request(req, &mut lock(&self.state), true, input.len())?;
-        let _reservation = Reservations {
+        let mut reservations = Reservations {
             state: &self.state,
             path: &path,
         };
@@ -1032,6 +1071,9 @@ impl Cluster {
             });
             value = reply.value;
             input = bytes;
+            // Another job may use this worker during the next stage.
+            // Leases on the remaining stages stay in force until used.
+            reservations.complete();
         }
         Ok(Run {
             first_token_us,
@@ -1051,10 +1093,10 @@ struct Reservations<'a> {
     state: &'a Mutex<Vec<State>>,
     path: &'a [(usize, Phase, f64)],
 }
-impl Drop for Reservations<'_> {
-    fn drop(&mut self) {
-        let mut all = lock(self.state);
-        for &(i, _, estimate) in self.path {
+impl Reservations<'_> {
+    fn complete(&mut self) {
+        if let Some((&(i, _, estimate), rest)) = self.path.split_first() {
+            let mut all = lock(self.state);
             let state = &mut all[i];
             state.pending -= 1;
             state.queued_ms = if state.pending == 0 {
@@ -1062,6 +1104,14 @@ impl Drop for Reservations<'_> {
             } else {
                 (state.queued_ms - estimate).max(0.)
             };
+            self.path = rest;
+        }
+    }
+}
+impl Drop for Reservations<'_> {
+    fn drop(&mut self) {
+        while !self.path.is_empty() {
+            self.complete();
         }
     }
 }
@@ -1096,6 +1146,97 @@ mod tests {
     }
     fn open(p: Plan) -> Result<Cluster> {
         Cluster::open(p, &Allow::hosts(["test-peer"]))
+    }
+
+    #[test]
+    fn short_spill_requires_pressure_consent_and_a_competitive_pinned_peer() -> Result<()> {
+        for pinned in [false, true] {
+            let mut p = plan();
+            if pinned {
+                p.nodes[1].public_key = Some("a".repeat(64));
+            }
+            let c = open(p)?;
+            let mut r = req();
+            r.policy.busy_spill_margin_ms = Some(20);
+            r.remote = true;
+            assert_eq!(c.quote(&r)?.nodes, ["local"]);
+            {
+                let mut s = lock(&c.state);
+                s[0].pending = 1;
+                s[0].queued_ms = 80.;
+            }
+            assert_eq!(c.quote(&r)?.nodes, [if pinned { "peer" } else { "local" }]);
+            r.policy.busy_spill_margin_ms = Some(200);
+            r.policy.queue = Some(QueuePreference::IdleFirst);
+            assert_eq!(c.quote(&r)?.nodes, ["local"]);
+            r.policy.busy_spill_margin_ms = None;
+            assert_eq!(c.quote(&r)?.nodes, ["local"]);
+            r.policy.busy_spill_margin_ms = Some(20);
+            r.remote = false;
+            assert_eq!(c.quote(&r)?.nodes, ["local"]);
+            r.remote = true;
+            r.policy.allowed_nodes = Some(vec!["local".into()]);
+            assert_eq!(c.quote(&r)?.nodes, ["local"]);
+            r.policy.allowed_nodes = None;
+            lock(&c.state)[1].transport = Some(150.);
+            assert_eq!(c.quote(&r)?.nodes, ["local"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn idle_first_fills_an_eligible_free_slot_while_honouring_budgets() -> Result<()> {
+        let c = open(plan())?;
+        let mut r = req();
+        r.remote = true;
+        r.policy.prompt_tokens = Some(1024);
+        {
+            let mut s = lock(&c.state);
+            s[1].pending = 1;
+            s[1].queued_ms = 50.;
+        }
+        assert_eq!(c.quote(&r)?.nodes, ["peer"]);
+        r.policy.queue = Some(QueuePreference::IdleFirst);
+        assert_eq!(c.quote(&r)?.nodes, ["local"]);
+        r.policy.deadline_ms = Some(400);
+        assert_eq!(c.quote(&r)?.nodes, ["peer"]);
+        r.remote = false;
+        assert!(c.quote(&r).is_err());
+        r.policy.deadline_ms = None;
+        r.policy.prompt_tokens = Some(1);
+        r.remote = true;
+        lock(&c.state).swap(0, 1);
+        assert_eq!(c.quote(&r)?.nodes, ["local"]);
+        Ok(())
+    }
+
+    #[test]
+    fn release_finished_phase_once_and_cancel_the_remainder() -> Result<()> {
+        let c = open(plan())?;
+        let mut r = req();
+        r.remote = true;
+        r.route = vec!["local".into(), "peer".into()];
+        let (_, path) = c.plan_request(&r, &mut lock(&c.state), true, 0)?;
+        let mut held = Reservations {
+            state: &c.state,
+            path: &path,
+        };
+        assert!(
+            c.telemetry()
+                .iter()
+                .all(|n| n.pending == 1 && n.queued_ms > 0.)
+        );
+        held.complete();
+        let now = c.telemetry();
+        assert_eq!((now[0].pending, now[0].queued_ms), (0, 0.));
+        assert_eq!(now[1].pending, 1);
+        drop(held);
+        assert!(
+            c.telemetry()
+                .iter()
+                .all(|n| n.pending == 0 && n.queued_ms == 0.)
+        );
+        Ok(())
     }
 
     #[test]

@@ -8,8 +8,8 @@ A Mac can use a remote CUDA worker without installing an NVIDIA runtime.
 One plan names persistent workers. Each runs one model or one component,
 loads lazily and serves sequential requests until the controller exits.
 Concurrent Rust callers can occupy different workers. Use multiple slots
-with separate memory reservations for replicas. The CLI handles one line
-at a time. No cluster daemon, registry, inbound listener or orchestration
+with separate memory reservations for replicas. The CLI defaults to one
+line at a time. Use [parallel jobs](#parallel-jobs) for independent requests. No cluster daemon, registry, inbound listener or orchestration
 service is required. See [measurements and limitations](../docs/cluster-results.md).
 
 ## Using a site gateway
@@ -111,6 +111,54 @@ feed multiple JSON lines to **one** process. The terminal response contains
 `ok`, `value`, `quote`, stage measurements and any failed first attempt.
 Streaming adds lines with a `piece` byte array. Concatenate bytes before
 UTF-8 decoding. Any failed line makes the CLI exit nonzero after EOF.
+
+## Parallel jobs
+
+Use one resident controller and a bounded number of independent callers.
+For a plan with two workers, start with two callers. The following requests
+are local unless you explicitly add remote consent to each one.
+
+```sh
+cat >queue.jsonl <<'JSON'
+{"model":"demo","policy":{"queue":"idle_first"},"task":{"kind":"text","prompt":"A blackbird","tokens":24}}
+{"model":"demo","policy":{"queue":"idle_first"},"task":{"kind":"text","prompt":"An oak tree","tokens":24}}
+JSON
+target/release/praecise-cluster plan.json --parallel 2 <queue.jsonl
+```
+
+Each free caller reads one more line. Replies arrive in completion order
+with a zero-based `index` identifying the original line. Read stdout while
+feeding large queues. A rejected job gets its own error and sets a nonzero
+exit status. An oversized line stops input. Keep independent jobs in this
+mode and use the serial interface for dependencies or streamed tokens.
+The controller preserves each job's consent, admission, signing and retry
+policy. The deadline starts when a caller takes a job. Time waiting in
+the input pipe is outside that deadline.
+
+Use 1–32 callers. The limit controls concurrent requests. Each configured
+worker still serves one stage at a time, with its own memory reservation.
+An encoder or prefill worker becomes available to the estimator when its
+stage finishes, even if a later stage is still running. Telemetry reports
+`queued_ms`, the total estimated service time of outstanding stages including
+active work. This is a reservation estimate, so a partially completed
+stage still contributes its original estimate.
+
+- `policy.queue` defaults to `estimated_finish`. For deep queues try
+  `idle_first` to spread work over free slots within the same locality and
+  cost preference. It can put a final job on a slower device.
+- `policy.busy_spill_margin_ms` lets a pinned remote peer compete with a
+  busy local slot for short jobs. An idle eligible local slot still wins.
+  The larger of this value and the plan's `spill_margin_ms` applies.
+  For these jobs the margin takes precedence over idle-first. Cost-first
+  requests keep their existing price priority. This option grants no
+  network access. Set `remote`, the host allowlist and an appropriate
+  `allowed_nodes` scope separately. Use `require_signed` to require pins on
+  every eligible route, including fallback when no local worker qualifies.
+- Parallel mode accepts inline jobs. Use `--hash-media` to discard binary
+  media after hashing it. File attachments, file output, streaming, quotes
+  and the single-turn gateway protocol use the serial interface.
+
+See [queue measurements and reproduction](../docs/cluster-results.md#independent-chat-queues).
 
 ## Placement
 

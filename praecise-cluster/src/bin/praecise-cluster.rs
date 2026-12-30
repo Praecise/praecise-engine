@@ -1,6 +1,8 @@
 //! Run newline-delimited jobs against a trusted placement plan.
 #[path = "praecise-cluster/advisor.rs"]
 mod advisor;
+#[path = "praecise-cluster/parallel.rs"]
+mod parallel;
 use anyhow::{Context, Result, ensure};
 use praecise_cluster::{Aborted, Allow, Cluster, Request};
 use serde_json::json;
@@ -11,16 +13,26 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let path = args
         .next()
-        .context("usage: praecise-cluster PLAN [--input RAW] [--out FILE] [--stream] [--quote] [--hash-media] [--advisor]")?;
+        .context("usage: praecise-cluster PLAN [--input RAW] [--out FILE] [--stream] [--quote] [--hash-media] [--advisor] [--parallel N]")?;
     let plan = serde_json::from_slice(&std::fs::read(path)?)?;
     let cluster = Cluster::open(plan, &Allow::from_env())?;
     let mut advisor_mode = false;
+    let mut parallel = None;
     let mut quote = false;
     let mut hash_media = false;
     let (mut input, mut out, mut stream) = (None, None, false);
     while let Some(arg) = args.next() {
         if arg == "--advisor" {
             advisor_mode = true;
+        } else if arg == "--parallel" {
+            ensure!(parallel.is_none(), "duplicate --parallel");
+            let n = args
+                .next()
+                .context("missing parallelism")?
+                .to_string_lossy()
+                .parse::<usize>()?;
+            ensure!((1..=32).contains(&n), "parallelism must be in 1..32");
+            parallel = Some(n);
         } else if arg == "--input" {
             input = Some(args.next().context("missing input file")?);
         } else if arg == "--out" {
@@ -36,15 +48,40 @@ fn main() -> Result<()> {
         }
     }
     ensure!(!hash_media || out.is_none(), "choose --out or --hash-media");
-    let mut reader = io::stdin().lock();
-    let mut writer = io::stdout().lock();
+    if let Some(n) = parallel {
+        ensure!(
+            !advisor_mode && !quote && !stream && input.is_none() && out.is_none(),
+            "parallel mode only accepts independent inline jobs and optional --hash-media"
+        );
+        return parallel::serve(&cluster, n, hash_media);
+    }
     if advisor_mode {
         ensure!(
             !quote && !stream && !hash_media && input.is_none() && out.is_none(),
             "advisor mode is exclusive"
         );
-        return advisor::serve(&cluster, reader, writer);
+        return advisor::serve(&cluster, io::stdin().lock(), io::stdout().lock());
     }
+    serial(
+        &cluster,
+        input.as_deref(),
+        out.as_deref(),
+        quote,
+        stream,
+        hash_media,
+    )
+}
+
+fn serial(
+    cluster: &Cluster,
+    input: Option<&std::ffi::OsStr>,
+    out: Option<&std::ffi::OsStr>,
+    quote: bool,
+    stream: bool,
+    hash_media: bool,
+) -> Result<()> {
+    let mut reader = io::stdin().lock();
+    let mut writer = io::stdout().lock();
     let mut count = 0;
     let mut failed = false;
     loop {
@@ -92,24 +129,34 @@ fn main() -> Result<()> {
                 }
                 Ok(())
             })?;
-            let data = &r.output.bytes;
-            if !data.is_empty() && !hash_media {
-                let file = out.as_ref().context("binary result requires --out")?;
-                std::fs::File::create_new(file)?.write_all(data)?;
-            }
-            Ok(
-                json!({"ok":true,"quote":r.quote,"attempts":r.attempts,"value":r.output.value,"stages":r.stages,"elapsed_us":r.elapsed_us,
-                "first_token_us":r.first_token_us,"bytes":data.len(),
-                "sha256":(!data.is_empty()).then(||hex::encode(Sha256::digest(data)))}),
-            )
+            completed(&r, out, hash_media)
         })();
-        let msg = run.unwrap_or_else(|e| {
-            failed = true;
-            json!({"ok":false,"error":e.to_string(),"aborted":e.downcast_ref::<Aborted>()})
-        });
+        failed |= run.is_err();
+        let msg = run.unwrap_or_else(|e| failure(&e));
         writeln!(writer, "{msg}")?;
         writer.flush()?;
     }
     ensure!(!failed, "one or more jobs failed");
     Ok(())
+}
+
+fn failure(e: &anyhow::Error) -> serde_json::Value {
+    json!({"ok":false,"error":e.to_string(),"aborted":e.downcast_ref::<Aborted>()})
+}
+
+fn completed(
+    r: &praecise_cluster::Run,
+    out: Option<&std::ffi::OsStr>,
+    hash_media: bool,
+) -> Result<serde_json::Value> {
+    let data = &r.output.bytes;
+    if !data.is_empty() && !hash_media {
+        let file = out.context("binary result requires --out")?;
+        std::fs::File::create_new(file)?.write_all(data)?;
+    }
+    Ok(
+        json!({"ok":true,"quote":r.quote,"attempts":r.attempts,"value":r.output.value,"stages":r.stages,"elapsed_us":r.elapsed_us,
+        "first_token_us":r.first_token_us,"bytes":data.len(),
+        "sha256":(!data.is_empty()).then(||hex::encode(Sha256::digest(data)))}),
+    )
 }

@@ -34,6 +34,69 @@ the combined configuration first, then Metal, then CUDA. Repeat with
 alternating order, varied prompts and a production batching baseline
 before using these numbers to size a deployment.
 
+## Independent chat queues
+
+When one worker is twice as slow as another, waiting for the slowest
+worker after every group can leave fast devices idle. We compared two
+ways to schedule a backlog of independent prompts. The default policy
+estimates when each eligible worker can finish. The optional
+`idle_first` policy gives free workers priority within the same
+preference class. Each caller pulls another job as it becomes free.
+
+Two runs used the same 72 synthetic survey prompts per mode, with a
+4,096-token context and up to 64 greedy output tokens per prompt.
+Three resident Metal slots served the same MiniCPM5 1B Q4_K_M release
+as above. Each mode used a fresh controller and warmed each slot once
+before timing. We rotated the order of the three modes over three
+rounds of 24 prompts. Each controller used either one or three callers.
+
+| Mode | First run, seconds | Repeat, seconds | Repeat, jobs/s | Repeat, jobs per slot |
+|---|---:|---:|---:|---|
+| One designated slot | 20.290 | 20.283 | 3.55 | 72 / 0 / 0 |
+| Estimated finish | 11.227 | 10.918 | 6.59 | 39 / 33 / 0 |
+| Idle first | 8.911 | 8.876 | 8.11 | 30 / 27 / 15 |
+
+Giving idle slots priority improved **throughput by 23–26%** over the
+default policy on the same pool. Both parallel modes matched the trimmed
+answer bytes of the control on all 72 prompts in each run. See the
+[per-round timings and assignment counts](benchmarks/metal-queue.jsonl).
+The first run compared answer digests at the gateways. The repeat sent
+answer text to the benchmark client and compared digests there.
+
+Each temporary test client passed the fixed synthetic workload to an
+existing gateway that required a signed Metal worker. The test clients
+used the Cluster pipe protocol without an additional signature. The
+times include dispatch, transport, gateway checks and generation.
+These clients did not supply the native worker's token-level prefill
+and decode timings. That changes calibration. The default policy left a
+slower slot unused in the repeat. A direct native plan can choose differently.
+
+The result measures aggregate completions on this workload. It gives
+no single-stream latency guarantee or comparison with continuous
+batching, native CUDA kernels or another serving engine. An earlier
+fixed-group pilot saw intermittent stalls and finished 24 prompts
+in 11.11 seconds against 6.87 seconds on one slot. One separate pilot
+slot disagreed on one of 24 answers. Retest both tail latency and output
+quality on each new checkpoint, device and driver combination.
+
+### Run a queue comparison
+
+For native chat workers use the [parallel CLI](../praecise-cluster/README.md#parallel-jobs)
+and [benchmark script](../scripts/bench-cluster-queue.py). The first slot
+is the serial control. Use distinct slots with the same model revision,
+context and template. Replace the example names with those in your plan.
+
+```sh
+cargo build --locked --release -p praecise-cluster --bin praecise-cluster
+scripts/bench-cluster-queue.py --plan plan.json --model demo --nodes a b c --require-signed
+```
+
+Add `--remote` only for approved SSH peers and configure the host allowlist.
+The default test runs 216 timed requests plus warmups. Each JSON line
+reports one round of one mode. Divide total jobs by total wall time per
+mode and inspect the match counts before comparing speeds. Repeat on
+representative traffic under controlled load before choosing a default.
+
 ## Latency of a short continuation
 
 A second fixture used 39 input tokens, 16 greedy outputs and a context of

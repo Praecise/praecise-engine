@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added bounded [parallel CLI jobs](praecise-cluster/README.md#parallel-jobs),
+  an idle-first queue option, a margin for short requests waiting locally
+  and a [repeatable queue benchmark](docs/cluster-results.md#independent-chat-queues).
+  Completed stages release their queue reservations immediately.
+
 - Added an optional [gateway interface](docs/site-inference.md) for bounded,
   single-turn chat. Chat workers use GGUF templates and parse the final answer.
 

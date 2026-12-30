@@ -71,6 +71,13 @@ the throughput of the faster single worker over six pairs. A sequential
 mixed workload ran 5.2% slower than the local control. Wan can place text
 encoding, denoising and video decoding independently.
 
+For a queue of independent jobs, [run the CLI in parallel](praecise-cluster/README.md#parallel-jobs).
+Keep the default time estimate for latency-sensitive traffic. On a
+[72-prompt Metal test](docs/cluster-results.md#independent-chat-queues),
+giving idle workers the next job improved throughput by 23–26% over
+estimated-finish scheduling across the same pool in two runs. Measure both policies on your traffic.
+The linked backend or hosted runtime still determines kernel performance.
+
 For weight distribution, see [expert and layer placement](docs/distributed-experts.md).
 The expert controller can split the weights and computation of a MiniCPM5
 MoE layer over authenticated SSH connections. The measured three-worker run
@@ -283,10 +290,11 @@ Backend::Vllm.ensure_reaches(&machine)?;        // refuses, naming the backends 
 | Groq, Cerebras, SambaNova | none | none | none; remote, opt-in (`praecise-remote`) |
 
 `praecise-hw` prints the accelerators of the machine it runs on, the build
-features that machine needs, and the route to each device. Only the NVIDIA
-rows have been run on their silicon; the rest are compiled or wired and wait
-for a run on the device. The full table, with what each word means, is
-in [docs/hardware.md](docs/hardware.md).
+features that machine needs and the route to each device. [Hardware
+coverage](docs/hardware.md) distinguishes earlier NVIDIA speculative decode
+verification, measured Apple Metal workloads, a Core ML forecast test,
+and integrations still awaiting device tests. A successful build alone
+does not demonstrate hardware acceleration.
 
 ## Running several engines: `praecise-host`
 

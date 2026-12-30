@@ -17,7 +17,11 @@ network socket. It runs as a child of the gateway.
 Build the [controller and workers](../praecise-cluster/README.md#build).
 Set up one plan per authorized pool. Do not start a separate worker for
 weights already served by another application unless you have reserved
-memory for both. [Furcate's hosted guide](https://github.com/furcateresearch/furcate/blob/main/hosted/README.md#praecise-cluster)
+memory for both. A site can assign the same machine limit to several
+providers. Keep native admissions separate from worker principals and
+model aliases. Rivier Stacks reads the native roster for managed fleet
+usage. It receives no placement authority from a model quote.
+[Furcate's hosted guide](https://github.com/furcateresearch/furcate/blob/main/hosted/README.md#praecise-cluster)
 describes the gateway configuration.
 
 To test independently, start `praecise-cluster /opt/inference/plan.json --advisor`

@@ -3,7 +3,7 @@
 
 mod client;
 mod receipt;
-pub use client::{Aborted, Economics, Policy, Quote, Telemetry};
+pub use client::{Aborted, Economics, Policy, QueuePreference, Quote, Telemetry};
 pub use receipt::{Receipt, generate_key};
 #[cfg(feature = "native")]
 mod native;
