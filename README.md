@@ -17,6 +17,11 @@ the default. [docs/hardware.md](docs/hardware.md) says what is supported on
 each and how far each claim has been proved;
 [docs/silicon-coverage.md](docs/silicon-coverage.md) is the plan behind it.
 
+**Praecise Cluster** is the open-source inference scheduler included with
+Engine. It places inference on workers you authorize. It runs on its own
+or behind a [Furcate gateway](docs/site-inference.md). Furcate manages
+machine access and shared capacity. A site can use either project independently.
+
 ## Pick a workload
 
 | Task | Start here |
@@ -498,6 +503,8 @@ is only as right as its assumptions, and the only test of those is measurement.
   what a confined engine needs to reach them, the memory and bandwidth of the
   systems worth planning for, and the `praecise-hw` binary. No dependencies.
 - `praecise-runtime` — the backend-agnostic runtime and inference API.
+- [`praecise-cluster`](praecise-cluster/README.md) runs local and SSH workers,
+  quotes inference jobs and supports explicit model-stage placement.
 - `praecise-host` — runtime hosts and the engine set: confined, supervised
   engines, one per model, within one memory budget; job engines and the
   `praecise-job` binary.

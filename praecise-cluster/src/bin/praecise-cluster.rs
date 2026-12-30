@@ -1,4 +1,6 @@
 //! Run newline-delimited jobs against a trusted placement plan.
+#[path = "praecise-cluster/advisor.rs"]
+mod advisor;
 use anyhow::{Context, Result, ensure};
 use praecise_cluster::{Aborted, Allow, Cluster, Request};
 use serde_json::json;
@@ -9,14 +11,17 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let path = args
         .next()
-        .context("usage: praecise-cluster PLAN [--input RAW] [--out FILE] [--stream] [--quote] [--hash-media]")?;
+        .context("usage: praecise-cluster PLAN [--input RAW] [--out FILE] [--stream] [--quote] [--hash-media] [--advisor]")?;
     let plan = serde_json::from_slice(&std::fs::read(path)?)?;
     let cluster = Cluster::open(plan, &Allow::from_env())?;
+    let mut advisor_mode = false;
     let mut quote = false;
     let mut hash_media = false;
     let (mut input, mut out, mut stream) = (None, None, false);
     while let Some(arg) = args.next() {
-        if arg == "--input" {
+        if arg == "--advisor" {
+            advisor_mode = true;
+        } else if arg == "--input" {
             input = Some(args.next().context("missing input file")?);
         } else if arg == "--out" {
             out = Some(args.next().context("missing output file")?);
@@ -33,6 +38,13 @@ fn main() -> Result<()> {
     ensure!(!hash_media || out.is_none(), "choose --out or --hash-media");
     let mut reader = io::stdin().lock();
     let mut writer = io::stdout().lock();
+    if advisor_mode {
+        ensure!(
+            !quote && !stream && !hash_media && input.is_none() && out.is_none(),
+            "advisor mode is exclusive"
+        );
+        return advisor::serve(&cluster, reader, writer);
+    }
     let mut count = 0;
     let mut failed = false;
     loop {

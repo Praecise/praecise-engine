@@ -199,8 +199,33 @@ fn text(p: &Profile) -> Result<()> {
                 tokens,
                 chat,
             } => {
-                let ids = if chat {
-                    be.encode_chat(None, &prompt)?
+                // Use the same model-specific template and answer parser as
+                // the batched runtime. ChatML alone can yield immediate EOS.
+                let format = if chat {
+                    use llama_cpp_2::model::AddBos;
+                    use praecise_runtime::{ChatFormat, ChatMessage, ChatTemplateSource, ChatTurn};
+                    let model = be.model();
+                    ensure!(
+                        model.str_to_token_with(&prompt, AddBos::Never, false)?
+                            == model.str_to_token(&prompt, AddBos::Never)?,
+                        "unexpected control token in chat"
+                    );
+                    let source = ChatTemplateSource::from_model(model)?;
+                    let messages = [ChatMessage::new("user", &prompt)];
+                    let turn = ChatTurn {
+                        enable_thinking: false,
+                        ..ChatTurn::new(&messages)
+                    };
+                    Some(ChatFormat::render(&source, &turn)?)
+                } else {
+                    None
+                };
+                let ids = if let Some(f) = &format {
+                    be.model()
+                        .str_to_token(f.prompt(), llama_cpp_2::model::AddBos::Always)?
+                        .into_iter()
+                        .map(|t| t.0)
+                        .collect()
                 } else {
                     be.tokenize_plain(&prompt)?.context("no tokenizer")?
                 };
@@ -255,13 +280,20 @@ fn text(p: &Profile) -> Result<()> {
                         be.decode(&[(0, t)])?;
                     }
                 }
-                json!({
-                    "text":String::from_utf8_lossy(&output),
+                let text = String::from_utf8_lossy(&output);
+                let mut value = json!({
+                    "text":text,
                     "tokens":generated,
                     "input_tokens":ids.len(),
                     "prefill_us":prefill_us,
                     "sampled_blocks":observed
-                })
+                });
+                if let Some(f) = format {
+                    let reply = f.parse(&text)?;
+                    ensure!(reply.tool_calls.is_empty(), "unexpected tool call");
+                    value["answer"] = json!(reply.content);
+                }
+                value
             }
             Task::Embed {
                 instruction,

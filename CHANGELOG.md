@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added an optional [gateway interface](docs/site-inference.md) for bounded,
+  single-turn chat. Chat workers use GGUF templates and parse the final answer.
+
 - Added [Praecise Cluster](praecise-cluster/README.md) with resident Metal,
   CUDA and CPU workers, admission quotes, explicit remote consent, streaming
   failure records, signed stage receipts and optional container execution.

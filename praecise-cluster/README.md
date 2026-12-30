@@ -12,6 +12,13 @@ with separate memory reservations for replicas. The CLI handles one line
 at a time. No cluster daemon, registry, inbound listener or orchestration
 service is required. See [measurements and limitations](../docs/cluster-results.md).
 
+## Using a site gateway
+
+The [advisor interface](../docs/site-inference.md) lets a site approve
+each single-turn chat before Cluster chooses an inference worker. No
+account, fleet product or hosted service is required for standalone use.
+The current controller, workers and advisor interface are Apache-2.0.
+
 ## Build
 
 Initialize the pinned submodules. Build the appropriate binary on each host
@@ -204,7 +211,7 @@ Treat hashes of predictable prompts as potentially sensitive.
 
 | Engine | Task and output |
 |---|---|
-| `gguf` | `text` uses greedy continuation or `chat:true` for the model template. `embed` accepts `instruction` and `inputs`. `decide` takes a [typed request](../docs/decide.md) in `request`. |
+| `gguf` | `text` uses greedy continuation or `chat:true` for the model template. Chat returns the parsed `answer` alongside raw `text`. Streaming pieces are raw model output. `embed` accepts `instruction` and `inputs`. `decide` takes a [typed request](../docs/decide.md) in `request`. |
 | `experts` | `experts` accepts a layer index and hidden float vector. Returns the routed layer result. |
 | `flux2`, `flux3`, `zimage`, `qwen_image`, `qwen_edit` | `image` returns PPM. For a reference image supply packed RGB bytes at the requested size to a supporting model. |
 | `wan`, `cosmos3`, `ltx` | `video` returns MP4. LTX profiles accept `distilled` and `upsample`. |
