@@ -1,4 +1,4 @@
-# Praecise Cluster
+# Praecise Cluster Community
 
 A Rust controller for an operator who owns several different inference devices.
 Use native Metal on macOS, CPU on a general-purpose host and CUDA on a Linux
@@ -17,7 +17,10 @@ service is required. See [measurements and limitations](../docs/cluster-results.
 The [advisor interface](../docs/site-inference.md) lets a site approve
 each single-turn chat before Cluster chooses an inference worker. No
 account, fleet product or hosted service is required for standalone use.
-The current controller, workers and advisor interface are Apache-2.0.
+The Community controller, workers and advisor interface in this directory
+remain Apache-2.0. The package and executable names remain `praecise-cluster`.
+See [editions and deployment boundaries](../docs/editions.md) for the separate
+commercial advisor and compatibility guidance.
 
 ## Build
 

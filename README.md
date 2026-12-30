@@ -17,10 +17,15 @@ the default. [docs/hardware.md](docs/hardware.md) says what is supported on
 each and how far each claim has been proved;
 [docs/silicon-coverage.md](docs/silicon-coverage.md) is the plan behind it.
 
-**Praecise Cluster** is the open-source inference scheduler included with
+**Praecise Cluster Community** is the open-source inference scheduler included with
 Engine. It places inference on workers you authorize. It runs on its own
 or behind a [Furcate gateway](docs/site-inference.md). Furcate manages
 machine access and shared capacity. A site can use either project independently.
+
+[Compare the editions](docs/editions.md) before deploying a shared pool.
+The commercial Praecise Cluster advisor is maintained separately. It adds
+operator-enforced placement rules and compares eligible workers by latency,
+estimated charge or energy. Building Engine or Community requires no private checkout.
 
 ## Pick a workload
 
